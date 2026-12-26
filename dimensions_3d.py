@@ -46,10 +46,14 @@ from core.history import Command
 from core.layers import DEFAULT_LAYER, active_layer
 from core.mesh import Edge, Face, Mesh
 try:
-    from tools.base import Tool
+    from tools.base import Tool, ToolContext
 except Exception:  # pragma: no cover - host provides it
-    class Tool:  # type: ignore[no-redef]
-        pass
+    try:
+        from tools.base import Tool
+    except Exception:
+        class Tool:  # type: ignore[no-redef]
+            pass
+    ToolContext = object  # type: ignore[assignment]
 
 KEY = "dimensions_3d"
 COLOR = (0.05, 0.38, 0.95)
@@ -2369,7 +2373,8 @@ def _add_edge_dimension(mesh: Mesh, a: QVector3D, b: QVector3D,
                         arrow_angle: float = DEFAULT_ARROW_ANGLE,
                         underline_text_box: bool = False,
                         frame_line_width: float | None = None,
-                        underline_height: float | None = None) -> None:
+                        underline_height: float | None = None,
+                        text_offset: QVector3D | None = None):
     baseline = _baseline_value(baseline)
     right, up, normal = view_basis
     depth = (
@@ -2440,6 +2445,12 @@ def _add_edge_dimension(mesh: Mesh, a: QVector3D, b: QVector3D,
     # by the justification mode and the block shifts from the
     # historical middle-left placement to its attachment
     # point, keeping that point on the dimension midpoint.
+    # Dragged dimension text: the stored displacement shifts
+    # only the label (and its underline); the dimension line,
+    # arrows and extension lines stay on the measured edge.
+    # The interrupted baseline gap follows the shifted label.
+    if text_offset is not None:
+        text_center = text_center + text_offset
     text_mesh = Mesh()
     label_width, _label_height, text_center = _add_justified_text(
         text_mesh, label, text_center, reading, glyph_up, normal,
@@ -2473,6 +2484,7 @@ def _add_edge_dimension(mesh: Mesh, a: QVector3D, b: QVector3D,
         holes = face.holes
         result = mesh.add_face(outer, hole_loops=holes or None)
         _set_face_color(result, color)
+    return text_center
 
 
 def _add_point_label(mesh: Mesh, center: QVector3D, label: str,
@@ -2830,7 +2842,9 @@ def _build_measurement_group(kind: str, references: list[dict],
             frame_fill_color, arrow_angle,
         )
     else:
-        _add_edge_dimension(
+        dimension_text_offset = _stored_vector(
+            options.get("dimension_text_offset"))
+        dimension_text_anchor = _add_edge_dimension(
             mesh, measured[0]["a"], measured[0]["b"], label,
             height, extrusion, line_width, font_family, arrow_style,
             offset, view_basis, show_lines, color,
@@ -2843,6 +2857,7 @@ def _build_measurement_group(kind: str, references: list[dict],
             frame_line_width=frame_line_width,
             underline_height=_underline_height_value(
                 options, frame_line_width, height),
+            text_offset=dimension_text_offset,
         )
 
     if kind == "edge":
@@ -2918,6 +2933,11 @@ def _build_measurement_group(kind: str, references: list[dict],
             group.ext[KEY]["leader_text_override"] = text_override
     else:
         group.ext[KEY]["dimension_terminator"] = "closed_arrow"
+        group.ext[KEY]["dimension_text_offset"] = _point_data(
+            dimension_text_offset)
+        if dimension_text_anchor is not None:
+            group.ext[KEY]["dimension_text_anchor"] = _point_data(
+                dimension_text_anchor)
     _LIVE_LINKS[group.uid] = [source["live"] for source in sources]
     return group
 
@@ -3352,6 +3372,9 @@ def _build_converted_group(kind, segments, text, options):
                     options.get("text_justification",
                                 "middle_left")),
                 extra_clearance=extra)
+        dimension_text_offset = _stored_vector(
+            options.get("dimension_text_offset"))
+        text_center = text_center + dimension_text_offset
         text_mesh = Mesh()
         label_width, _label_height, text_center = _add_justified_text(
             text_mesh, label, text_center, reading, glyph_up,
@@ -3569,6 +3592,10 @@ def _build_converted_group(kind, segments, text, options):
         _store_leader_fields(group.ext[KEY], options, frame_line_width)
     else:
         group.ext[KEY]["dimension_terminator"] = "closed_arrow"
+        group.ext[KEY]["dimension_text_offset"] = _point_data(
+            dimension_text_offset)
+        group.ext[KEY]["dimension_text_anchor"] = _point_data(
+            text_center)
     return group
 
 
@@ -4222,6 +4249,7 @@ def _rebuild_generated_group(scene, group, viewport, data=None):
             data.get("end_pattern", "closed_arrow"))),
         "leader_points": data.get("leader_points"),
         "leader_text_offset": data.get("leader_text_offset"),
+        "dimension_text_offset": data.get("dimension_text_offset"),
         "leader_start_arrow_normal_plane": bool(
             data.get("leader_start_arrow_normal_plane", False)),
         "leader_end_arrow_normal_plane": bool(
@@ -4489,6 +4517,316 @@ def move_selected_leader(app, target="whole", vertex_index=1,
     except Exception as exc:
         log.exception("Could not move leader")
         QMessageBox.critical(None, "Move Leader", str(exc))
+
+
+def _world_to_pixel(viewport, point):
+    """Project one world point to viewport pixels, or None."""
+    projector = getattr(viewport, "_world_to_pixel", None)
+    if callable(projector):
+        try:
+            pixel = projector(point)
+        except Exception:
+            return None
+        if pixel is None:
+            return None
+        try:
+            return float(pixel[0]), float(pixel[1])
+        except (TypeError, ValueError, IndexError):
+            return None
+    projector = getattr(viewport, "world_to_pixels", None)
+    if callable(projector):
+        try:
+            import numpy as _np
+            xs, ys, visible = projector(_np.array(
+                [[point.x(), point.y(), point.z()]], dtype=float))
+            if len(xs) and bool(visible[0]):
+                return float(xs[0]), float(ys[0])
+        except Exception:
+            return None
+    return None
+
+
+
+def _is_dimension_data(data) -> bool:
+    """Generated dimension whose label can be dragged."""
+    if not isinstance(data, dict):
+        return False
+    kind = data.get("kind")
+    return bool(kind == "converted_dimension"
+                or (kind == "edge" and not data.get("aggregate")))
+
+
+def _dimension_text_anchor(scene, group, data):
+    """Current label centre of a dimension, or None.
+
+    New groups store dimension_text_anchor at build time.
+    Older groups (no offset or anchor stored, as in the
+    console case) are located from their source edge or
+    converted segments plus the stored offset, so Drag text
+    reaches them without a prior Update.
+    """
+    stored = _stored_points([data.get("dimension_text_anchor")])
+    if stored:
+        return stored[0]
+    offset = _stored_vector(data.get("dimension_text_offset"))
+    try:
+        height = float(data.get("height", 0.10))
+        right, up, normal = _view_basis(
+            _view_for_plane(data.get("plane")), None)
+        if data.get("kind") == "converted_dimension":
+            segments = _stored_segments(data.get("segments"))
+            if not segments:
+                return None
+            a, b = max(segments, key=lambda seg: (
+                seg[1] - seg[0]).length())
+            return (a + b) * 0.5 + up * (height * 0.72) + offset
+        refs = data.get("sources") or []
+        if not refs:
+            return None
+        live_sources = _LIVE_LINKS.get(group.uid, [])
+        source = _resolve_reference(
+            scene, refs[0],
+            live_sources[0] if live_sources else None)
+        measured = _measure(source, "edge")
+        a, b = measured["a"], measured["b"]
+        direction = _unit(b - a)
+        text_up = up - direction * QVector3D.dotProduct(
+            up, direction)
+        if text_up.length() <= 1e-8:
+            text_up = QVector3D.crossProduct(normal, direction)
+        text_up = _unit(text_up)
+        side = -text_up
+        center = measured.get("reference_center")
+        if center is not None:
+            radial = (a + b) * 0.5 - center
+            radial = radial - direction * QVector3D.dotProduct(
+                radial, direction)
+            radial = radial - normal * QVector3D.dotProduct(
+                radial, normal)
+            if radial.length() > 1e-8:
+                side = _unit(radial)
+        dim_offset = float(data.get("offset", height * 1.5))
+        midpoint = (a + b) * 0.5 + side * dim_offset
+        if (_baseline_value(data.get("baseline", "none")) != "none"
+                and data.get("show_lines", True)):
+            reading = direction if QVector3D.dotProduct(
+                direction, right) >= 0 else -direction
+            glyph_up = _unit(QVector3D.crossProduct(
+                normal, reading))
+            extra = 0.0
+            if data.get("underline_text_box"):
+                gap, thickness = _underline_metrics(
+                    data.get("frame_line_width")
+                    or data.get("line_width", 0.0025), height,
+                    _underline_height_value(
+                        data, data.get("frame_line_width"),
+                        height))
+                extra = gap + thickness
+            name = str(getattr(group, "name", "") or "")
+            label = name.split(":", 1)[-1].strip()
+            return (_seated_text_center(
+                midpoint, text_up, glyph_up, height,
+                float(data.get("line_width", 0.0025)), label,
+                _justification_value(
+                    data.get("text_justification",
+                             "middle_left")),
+                extra_clearance=extra) + offset)
+        return midpoint + text_up * (height * 0.12) + offset
+    except Exception:
+        return None
+
+
+def _leader_text_hit(scene, viewport, x, y):
+    """Nearest generated text whose box contains (x, y).
+
+    Leader/callout boxes are estimated from the stored text
+    anchor (last leader vertex plus the stored text offset);
+    dimension labels (edge and converted dimension) from
+    their stored dimension_text_anchor, or from the source
+    edge for older groups with neither anchor nor offset.
+    The nearest anchor wins when boxes overlap.
+    """
+    candidates = []
+    for group, _parent, _index, _path in _group_locations(scene):
+        data = (getattr(group, "ext", None) or {}).get(KEY)
+        if _is_dimension_data(data):
+            text = _clean_multiline_text(data.get("text", ""))
+            if not text:
+                # Edge dimensions carry the label in the group
+                # name ("3D Length Measurement: 2.83 m").
+                name = str(getattr(group, "name", "") or "")
+                text = name.split(":", 1)[-1].strip() or "0.00"
+            anchor = _dimension_text_anchor(scene, group, data)
+            if anchor is None:
+                continue
+        elif _is_leader_data(data):
+            text = _clean_multiline_text(
+                data.get("leader_text_override")
+                or data.get("text", ""))
+            if not text:
+                continue
+            points = _stored_points(data.get("leader_points"))
+            if len(points) < 2 and data.get(
+                    "kind") == "converted_leader":
+                points, _rest = _ordered_chain(
+                    _stored_segments(data.get("segments")))
+            if len(points) < 2:
+                continue
+            anchor = points[-1] + _stored_vector(
+                data.get("leader_text_offset"))
+        else:
+            continue
+        try:
+            height = float(data.get("height", 0.10))
+            right, up, _normal = _view_basis(
+                _view_for_plane(data.get("plane")), None)
+        except Exception:
+            continue
+        lines = text.split("\n")
+        width = max(len(line) for line in lines) * height * 0.62
+        width += height * float(data.get("text_margin", 0.60)) * 2.0
+        block = len(lines) * height * 1.25
+        corners = [
+            anchor + right * sx * width + up * sy * block
+            for sx in (-1.0, 1.0) for sy in (-1.0, 1.0)]
+        pixels = [_world_to_pixel(viewport, corner)
+                  for corner in corners]
+        if any(pixel is None for pixel in pixels):
+            continue
+        left = min(pixel[0] for pixel in pixels) - 6.0
+        right_edge = max(pixel[0] for pixel in pixels) + 6.0
+        top = min(pixel[1] for pixel in pixels) - 6.0
+        bottom = max(pixel[1] for pixel in pixels) + 6.0
+        if left <= x <= right_edge and top <= y <= bottom:
+            center = _world_to_pixel(viewport, anchor)
+            distance = (math.hypot(x - center[0], y - center[1])
+                        if center is not None else 0.0)
+            candidates.append((distance, group))
+    if not candidates:
+        return None
+    return min(candidates, key=lambda item: item[0])[1]
+
+
+def _drag_leader_text(scene, viewport, group, delta) -> None:
+    """Store a dragged text displacement on the leader itself.
+
+    Same storage as Move selected / Text only: the delta is
+    added to leader_text_offset and the group is rebuilt, so
+    the dragged position survives Update, saving and
+    reopening, and the end arrow turns to the new approach.
+    """
+    materialized = _rebuild_generated_group(scene, group, viewport)
+    data = copy.deepcopy((materialized.ext or {})[KEY])
+    if _is_dimension_data(data):
+        # Dimension label: its own stored displacement, apart
+        # from the leader offset. Line, arrows and baseline
+        # stay; only text and underline move, and the
+        # interrupted baseline gap follows the label.
+        offset = _stored_vector(data.get("dimension_text_offset"))
+        data["dimension_text_offset"] = _point_data(offset + delta)
+    else:
+        offset = _stored_vector(data.get("leader_text_offset"))
+        data["leader_text_offset"] = _point_data(offset + delta)
+    updated = _rebuild_generated_group(scene, group, viewport, data)
+    _replace_generated_group(scene, viewport, group, updated)
+
+
+class _DragLeaderTextTool(Tool):
+    """Drag a generated leader/callout text in the viewport."""
+
+    name = "Drag Leader Text"
+    shortcut = None
+    description = "Drag a generated leader, callout or dimension text to reposition it."
+    uses_snap = False
+    allow_inferences = False
+
+    def __init__(self, app):
+        self.app = app
+        self._target = None
+        self._start_world = None
+        self._last_world = None
+        self._start_screen = None
+        self._last_screen = None
+
+    def on_activate(self, viewport) -> None:
+        self._forget()
+
+    def on_deactivate(self, viewport) -> None:
+        self._forget()
+
+    def on_click(self, ctx) -> None:
+        viewport = ctx.viewport
+        scene = _viewport_scene(viewport)
+        self._target = _leader_text_hit(
+            scene, viewport, ctx.screen.x(), ctx.screen.y())
+        if self._target is None:
+            self._forget()
+            viewport.flash_status(
+                "Click on a leader, callout or dimension text to drag it. "
+                "If nothing is found, select the leader and "
+                "Update once so its vertices are stored.", 4000)
+            return
+        self._start_world = QVector3D(ctx.world)
+        self._last_world = QVector3D(ctx.world)
+        self._start_screen = (ctx.screen.x(), ctx.screen.y())
+        self._last_screen = self._start_screen
+        viewport.flash_status(
+            "Drag to reposition the text.", 3000)
+
+    def on_hover(self, ctx) -> None:
+        if self._target is None:
+            return
+        self._last_world = QVector3D(ctx.world)
+        self._last_screen = (ctx.screen.x(), ctx.screen.y())
+
+    def on_release(self, viewport) -> None:
+        target = self._target
+        start, last = self._start_world, self._last_world
+        start_screen, last_screen = (
+            self._start_screen, self._last_screen)
+        self._forget()
+        if (target is None or start is None or last is None
+                or start_screen is None or last_screen is None
+                or math.hypot(last_screen[0] - start_screen[0],
+                              last_screen[1] - start_screen[1]) < 2.0):
+            return
+        delta = last - start
+        if delta.length() <= 1e-8:
+            return
+        try:
+            _drag_leader_text(
+                _viewport_scene(viewport), viewport, target, delta)
+            viewport.flash_status(
+                "Text moved. The position is stored on "
+                "the group and survives Update.", 4000)
+        except Exception as exc:
+            log.exception("Could not drag leader text")
+            QMessageBox.critical(None, "Drag Leader Text", str(exc))
+
+    def on_cancel(self, viewport) -> None:
+        self._forget()
+        viewport.update()
+
+    def _forget(self) -> None:
+        self._target = None
+        self._start_world = None
+        self._last_world = None
+        self._start_screen = None
+        self._last_screen = None
+
+
+def activate_drag_text(app) -> None:
+    """Arm the Drag text tool from the panel or the menu."""
+    viewport = _active_viewport(app)
+    try:
+        viewport.set_active_tool(_DragLeaderTextTool(app))
+        viewport.setFocus()
+        viewport.flash_status(
+            "Drag a leader, callout or dimension text to reposition it.",
+            4000)
+    except Exception as exc:
+        log.exception("Could not activate Drag text")
+        QMessageBox.critical(None, "Drag Leader Text", str(exc))
 
 
 def _apply_panel_settings(data, options):
@@ -5031,7 +5369,18 @@ class Dimensions3DPanel(QWidget):
         # column, under Move Z, instead of leaving that
         # column half empty above a separate button row.
         move_right.addRow(self.apply_move_button)
+        self.drag_text_button = QPushButton("Drag text", self)
+        self.drag_text_button.setToolTip(
+            "Drag a leader, callout or dimension text "
+            "directly in the viewport. Click on the text "
+            "and drag; the new "
+            "position is stored on the leader itself, like "
+            "Move selected / Text only, and survives Update, "
+            "saving and reopening.")
+        self.drag_text_button.clicked.connect(
+            lambda _checked=False: activate_drag_text(self._app))
         move_buttons.addWidget(self.load_leader_button, 1)
+        move_buttons.addWidget(self.drag_text_button, 1)
         move_buttons.addWidget(
             self.convert_leader_shape_button, 1)
         leader_layout.addLayout(move_buttons)
@@ -5248,7 +5597,8 @@ class Dimensions3DPanel(QWidget):
             "Pattern settings belong specifically to the "
             "leader line; dimension lines keep closed arrows. "
             "Leader text may have several lines (Enter). To "
-            "move a leader, select it, choose Text only, "
+            "move a leader, use Drag text in the viewport, or "
+            "select it, choose Text only, "
             "Whole leader or One vertex, enter X/Y/Z and Apply "
             "move; moving the text turns the end arrow to it "
             "and moving the origin reorients the start arrow. "
@@ -6103,6 +6453,10 @@ def setup(app) -> None:
              lambda: create_callouts(app),
              "Create editable, GLB-exportable text callouts, "
              "using the Dimensions 3D panel settings."),
+            ("Drag Leader / Callout / Dimension Text",
+             lambda: activate_drag_text(app),
+             "Drag a generated leader, callout or dimension text in the "
+             "viewport; the position is stored on the leader."),
             ("Edit Selected Leader / Callout Text...",
              lambda: edit_leader_text(app),
              "Change the text, several lines allowed, of the "
