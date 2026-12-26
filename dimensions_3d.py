@@ -72,7 +72,7 @@ PATTERNS = (
 _PATTERN_VALUES = {value for _label, value in PATTERNS}
 # Baseline under the measure text. "none" is the historical
 # drawing: the text floats above the dimension line with no
-# baseline under it. "complete" seats the text on a continuous
+# baseline under it. "complete" seats the text above a continuous
 # dimension line passing under its projection; "interrupted"
 # seats the text the same way but breaks the line under the
 # projection of the text, with a small clearance on each side.
@@ -1195,18 +1195,38 @@ def _baseline_value(value, fallback="none") -> str:
     return value if value in _BASELINE_VALUES else fallback
 
 
-def _seated_text_center(midpoint, up_ref, glyph_up, height,
-                        line_width):
-    """Text origin with the glyph block seated on the baseline.
+BASELINE_TEXT_CLEARANCE_RATIO = 0.12
 
-    The native text origin is the glyph baseline and glyphs rise
-    along glyph_up. When glyph_up points away from the text side,
-    the origin must sit one text height farther along up_ref so
-    the block still rests on the line instead of crossing it.
+
+def _text_block_height(label, height):
+    lines = _text_lines(label)
+    if not lines:
+        return float(height)
+    return float(height) + (len(lines) - 1) * float(height) * 1.25
+
+
+def _seated_text_center(midpoint, up_ref, glyph_up, height,
+                        line_width, label="",
+                        justification="middle_left",
+                        extra_clearance=0.0):
+    """Nominal centre with the whole text block above the baseline.
+
+    The returned point is the nominal centre consumed by
+    _add_justified_text, not the final block centre: the CAD
+    justification shift is undone here so every justification
+    mode leaves the actual block bottom the same clearance
+    above the top edge of the baseline beam. Seating only the
+    nominal centre on the line put half the block below it,
+    which is why the complete baseline crossed the text.
     """
-    lift = line_width * 0.5
-    if QVector3D.dotProduct(glyph_up, up_ref) < 0:
-        lift += height
+    block_height = _text_block_height(label, height)
+    vertical, _horizontal = _justification_parts(justification)
+    clearance = (float(height) * BASELINE_TEXT_CLEARANCE_RATIO
+                 + max(0.0, float(extra_clearance or 0.0)))
+    lift = (float(line_width) * 0.5 + clearance
+            + block_height * 0.5
+            + QVector3D.dotProduct(glyph_up, up_ref)
+            * vertical * block_height * 0.5)
     return midpoint + up_ref * lift
 
 
@@ -2025,14 +2045,19 @@ def _add_leader_text(mesh, line_end, text_dir, side, normal, label,
                      end_arrow_normal_plane=True,
                      arrow_angle=DEFAULT_ARROW_ANGLE,
                      embrace_mode="pair",
-                     frame_fill_clearance=0.30):
+                     frame_fill_clearance=0.30,
+                     end_arrow_text_distance=None,
+                     underline_text_box=False,
+                     underline_height=None):
     """Place leader text after the end symbol, sized to fit it.
 
     The text may have several lines. It is measured first as one
     block, so a frame contains every line, an embrace pattern
     pairs around the whole block (or shows only its start
     symbol), and an arrow or dot stands
-    before it with a margin gap, centred on the block. An
+    before it at the chosen distance from the text box
+    (the historical margin gap when none is given),
+    centred on the block. An
     arrow or dot is rotated to ``arrow_dir`` -- the current
     approach from the leader to the moved text -- while the
     glyphs keep the readable axis and never rotate or mirror.
@@ -2083,9 +2108,15 @@ def _add_leader_text(mesh, line_end, text_dir, side, normal, label,
         delta = _justification_delta(
             reading, side, text_width, text_block_height,
             justification)
+    underline_center = None
+    underline_width = text_width
+    underline_box_height = text_block_height
     if pattern in FRAME_PATTERNS:
         total = layout["total_width"]
         text_center = line_end + placement * (total * 0.5) + delta
+        underline_center = text_center
+        underline_width = total
+        underline_box_height = layout["box_height"]
         _add_centered_symbol(
             mesh, text_center, reading, side, normal,
             pattern, layout, line_width, line_height,
@@ -2097,6 +2128,9 @@ def _add_leader_text(mesh, line_end, text_dir, side, normal, label,
         glyph = layout["glyph_width"]
         total = layout["total_width"]
         block_center = line_end + placement * (total * 0.5) + delta
+        underline_center = block_center
+        underline_width = total
+        underline_box_height = layout["box_height"]
         if embrace_mode == "start_only":
             # Only the opening symbol, before the text; the
             # text then ends the occupied width, with the same
@@ -2128,7 +2162,17 @@ def _add_leader_text(mesh, line_end, text_dir, side, normal, label,
     elif pattern in {"open_arrow", "closed_arrow", "open_dot",
                      "closed_dot"}:
         symbol_width = layout["width"]
-        total = symbol_width + margin + text_width
+        # Exact distance from the arrow tip (or the nearest
+        # dot edge) to the text box, measured along the
+        # approach axis. Zero touches the box; absent keeps
+        # the historical margin gap. The projected half
+        # extent of the block makes the distance exact on a
+        # diagonal approach too, not only when the reading
+        # axis and the approach coincide.
+        gap = _end_arrow_text_distance(
+            {"end_arrow_text_distance": end_arrow_text_distance},
+            margin)
+        total = symbol_width + gap + text_width
         # Only the symbol turns. Its axis is the approach from
         # the leader vertices to the current text anchor, so a
         # text move and an origin move both reorient it; the
@@ -2154,12 +2198,27 @@ def _add_leader_text(mesh, line_end, text_dir, side, normal, label,
         # anchor left a diagonal arrow pointing away from the
         # text at creation. Glyphs still run on the reading
         # axis, so the block itself never rotates or mirrors.
+        half_extent = (
+            abs(QVector3D.dotProduct(reading, axis))
+            * text_width * 0.5
+            + abs(QVector3D.dotProduct(side, axis))
+            * text_block_height * 0.5)
         text_center = line_end + axis * (
-            symbol_width + margin + text_width * 0.5) + delta
+            symbol_width + gap + half_extent
+            - QVector3D.dotProduct(delta, axis)) + delta
+        underline_center = text_center
     else:
         total = text_width
         text_center = (line_end + placement * (text_width * 0.5)
                        + delta)
+        underline_center = text_center
+    if underline_text_box:
+        _add_text_box_underline(
+            mesh, underline_center, reading, side, normal,
+            underline_width, underline_box_height,
+            frame_line_width or line_width, height, color,
+            max(line_height, extrusion),
+            underline_height=underline_height)
     # The multiline block is already centred on its own centre.
     for face in text_mesh.faces:
         outer = [point + text_center for point in face.vertices]
@@ -2307,7 +2366,10 @@ def _add_edge_dimension(mesh: Mesh, a: QVector3D, b: QVector3D,
                         baseline: str = "none",
                         reference_center: QVector3D | None = None,
                         justification: str = "middle_left",
-                        arrow_angle: float = DEFAULT_ARROW_ANGLE) -> None:
+                        arrow_angle: float = DEFAULT_ARROW_ANGLE,
+                        underline_text_box: bool = False,
+                        frame_line_width: float | None = None,
+                        underline_height: float | None = None) -> None:
     baseline = _baseline_value(baseline)
     right, up, normal = view_basis
     depth = (
@@ -2365,8 +2427,15 @@ def _add_edge_dimension(mesh: Mesh, a: QVector3D, b: QVector3D,
         text_center = (midpoint + text_up * (height * 0.62)
                        - glyph_up * (height * 0.5))
     else:
+        extra = 0.0
+        if underline_text_box:
+            gap, thickness = _underline_metrics(
+                frame_line_width or line_width, height,
+                underline_height)
+            extra = gap + thickness
         text_center = _seated_text_center(
-            midpoint, text_up, glyph_up, height, line_width)
+            midpoint, text_up, glyph_up, height, line_width,
+            label, justification, extra_clearance=extra)
     # The measure label is a text block too: its lines align
     # by the justification mode and the block shifts from the
     # historical middle-left placement to its attachment
@@ -2392,6 +2461,13 @@ def _add_edge_dimension(mesh: Mesh, a: QVector3D, b: QVector3D,
                      line_height or line_width, color,
                      margin_ratio, symbol_scale, span * 0.45,
                      arrow_angle=arrow_angle)
+    if underline_text_box:
+        _add_text_box_underline(
+            mesh, text_center, reading, glyph_up, normal,
+            label_width, _label_height,
+            frame_line_width or line_width, height, color,
+            max(line_height or line_width, extrusion),
+            underline_height=underline_height)
     for face in text_mesh.faces:
         outer = face.vertices
         holes = face.holes
@@ -2474,13 +2550,26 @@ def _add_point_label(mesh: Mesh, center: QVector3D, label: str,
                     "leader_end_arrow_normal_plane", True)),
                 arrow_angle=arrow_angle,
                 embrace_mode=_embrace_mode(opts),
-                frame_fill_clearance=_fill_clearance(opts))
+                frame_fill_clearance=_fill_clearance(opts),
+                end_arrow_text_distance=_end_arrow_text_distance(opts),
+                underline_text_box=bool(
+                    opts.get("underline_text_box", False)),
+                underline_height=_underline_height_value(
+                    opts, frame_line_width or line_width, height))
             return
-    _add_justified_text(
+    _width, _bh, _center = _add_justified_text(
         mesh, label,
         label_center + (text_offset or QVector3D(0.0, 0.0, 0.0)),
         right, up, normal, height, extrusion, font_family, color,
         justification)
+    opts = leader_options or {}
+    if opts.get("underline_text_box"):
+        _add_text_box_underline(
+            mesh, _center, right, up, normal, _width, _bh,
+            frame_line_width or line_width, height, color,
+            max(line_height or line_width, extrusion),
+            underline_height=_underline_height_value(
+                opts, frame_line_width or line_width, height))
 
 
 def _line_options(options, height, leader: bool = True):
@@ -2523,6 +2612,91 @@ def _embrace_mode(options):
         (options or {}).get("leader_embrace_mode", "pair"))
 
 
+def _end_arrow_text_distance(options, fallback=None):
+    """Exact gap from the end arrow/dot to the text box.
+
+    Absent (a group or style saved before the control
+    existed) keeps the historical margin gap, so old
+    leaders rebuild exactly as drawn.
+    """
+    raw = (options or {}).get("end_arrow_text_distance")
+    if raw is None:
+        return fallback
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(value):
+        return fallback
+    return min(max(value, 0.0), 100.0)
+
+
+DEFAULT_UNDERLINE_HEIGHT = 0.0025
+
+
+def _underline_height_value(options, frame_line_width=None,
+                            text_height=None):
+    """Underline height (its solid thickness), safely bounded.
+
+    Absent from an old group, the historical thickness is
+    kept: the larger of the frame line width and 0.025 of
+    the text height. A value chosen in the panel is exact
+    and no longer follows Frame line width.
+    """
+    raw = (options or {}).get("underline_height")
+    if raw is None:
+        fallback = max(0.0001, float(frame_line_width or 0.0),
+                       float(text_height or 0.0) * 0.025)
+        if frame_line_width is None and text_height is None:
+            fallback = max(fallback, DEFAULT_UNDERLINE_HEIGHT)
+        return fallback
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return _underline_height_value(
+            {}, frame_line_width, text_height)
+    if not math.isfinite(value):
+        return _underline_height_value(
+            {}, frame_line_width, text_height)
+    return min(max(value, 0.0001), 10.0)
+
+
+def _underline_metrics(frame_line_width, text_height,
+                       underline_height=None):
+    if underline_height is None:
+        thickness = _underline_height_value(
+            {}, frame_line_width, text_height)
+    else:
+        thickness = _underline_height_value(
+            {"underline_height": underline_height},
+            frame_line_width, text_height)
+    gap = float(text_height) * 0.08
+    return gap, thickness
+
+
+def _add_text_box_underline(mesh, center, reading, side, normal,
+                            width, box_height, frame_line_width,
+                            text_height, color, depth,
+                            underline_height=None):
+    """Solid underline spanning the full text box, below it.
+
+    Width is the whole box: the frame/embrace extremes for
+    those patterns, the measured text block otherwise. Its
+    height (thickness) is the Underline height control;
+    absent, the historical frame-width thickness is kept.
+    """
+    if center is None or width <= 1e-9:
+        return None
+    gap, thickness = _underline_metrics(
+        frame_line_width, text_height, underline_height)
+    underline_y = -(box_height * 0.5 + gap + thickness * 0.5)
+    start = center + reading * (-width * 0.5) + side * underline_y
+    end = center + reading * (width * 0.5) + side * underline_y
+    _add_box_beam(mesh, start, end, thickness, color, depth,
+                  side, normal)
+    return start, end
+
+
 def _symbol_options(options):
     margin = float(options.get("text_margin", 0.60))
     scale = float(options.get("symbol_scale", 1.0))
@@ -2552,6 +2726,14 @@ def _store_leader_fields(data, options, frame_line_width):
         options.get("leader_end_arrow_normal_plane", True))
     data["leader_embrace_mode"] = _embrace_mode(options)
     data["frame_fill_clearance"] = _fill_clearance(options)
+    data["end_arrow_text_distance"] = _end_arrow_text_distance(
+        options, float(options.get("text_margin", 0.60))
+        * float(options.get("height", 0.10))
+        * float(options.get("symbol_scale", 1.0)))
+    data["underline_text_box"] = bool(
+        options.get("underline_text_box", False))
+    data["underline_height"] = _underline_height_value(
+        options, frame_line_width, options.get("height"))
     data["leader_shape"] = _leader_shape(options.get("leader_shape"))
     data["leader_section_length"] = float(
         options.get("leader_section_length", 0.30))
@@ -2656,6 +2838,11 @@ def _build_measurement_group(kind: str, references: list[dict],
             margin_ratio, symbol_scale, baseline,
             measured[0].get("reference_center"), justification,
             arrow_angle,
+            underline_text_box=bool(
+                options.get("underline_text_box", False)),
+            frame_line_width=frame_line_width,
+            underline_height=_underline_height_value(
+                options, frame_line_width, height),
         )
 
     if kind == "edge":
@@ -2698,6 +2885,12 @@ def _build_measurement_group(kind: str, references: list[dict],
             "frame_fill_color": list(_clean_rgb(options.get(
                 "frame_fill_color", (1.0, 1.0, 1.0)))),
             "frame_fill_clearance": _fill_clearance(options),
+            "end_arrow_text_distance": _end_arrow_text_distance(
+                options, margin_ratio * height * symbol_scale),
+            "underline_text_box": bool(
+                options.get("underline_text_box", False)),
+            "underline_height": _underline_height_value(
+                options, frame_line_width, height),
             "baseline": baseline,
             "text_justification": justification,
             "offset": offset,
@@ -2836,13 +3029,26 @@ def _build_callout_group(
                     "leader_end_arrow_normal_plane", True)),
                 arrow_angle=arrow_angle,
                 embrace_mode=_embrace_mode(options),
-                frame_fill_clearance=_fill_clearance(options))
+                frame_fill_clearance=_fill_clearance(options),
+                end_arrow_text_distance=_end_arrow_text_distance(
+                    options),
+                underline_text_box=bool(
+                    options.get("underline_text_box", False)),
+                underline_height=_underline_height_value(
+                    options, frame_line_width, height))
     else:
-        _add_justified_text(
+        _width, _bh, _center = _add_justified_text(
             mesh, text, label_center + text_offset, right, up, normal,
             height, extrusion, font_family, color,
             _justification_value(
                 options.get("text_justification", "middle_left")))
+        if options.get("underline_text_box"):
+            _add_text_box_underline(
+                mesh, _center, right, up, normal, _width, _bh,
+                frame_line_width, height, color,
+                max(line_height, extrusion),
+                underline_height=_underline_height_value(
+                    options, frame_line_width, height))
     # Every face was already colored as built. Do not repaint
     # the whole mesh with the main color here: that erased the
     # frame fill color the user picked.
@@ -2875,6 +3081,12 @@ def _build_callout_group(
             "frame_fill_color": list(_clean_rgb(options.get(
                 "frame_fill_color", (1.0, 1.0, 1.0)))),
             "frame_fill_clearance": _fill_clearance(options),
+            "end_arrow_text_distance": _end_arrow_text_distance(
+                options, margin_ratio * height * symbol_scale),
+            "underline_text_box": bool(
+                options.get("underline_text_box", False)),
+            "underline_height": _underline_height_value(
+                options, frame_line_width, height),
             "leader_start_pattern": start_pattern,
             "leader_end_pattern": end_pattern,
             "leader_start_arrow_normal_plane": bool(
@@ -3127,8 +3339,19 @@ def _build_converted_group(kind, segments, text, options):
             text_center = (midpoint + side * (height * 1.22)
                            - glyph_up * (height * 0.5))
         else:
+            extra = 0.0
+            if options.get("underline_text_box"):
+                gap, thickness = _underline_metrics(
+                    frame_line_width, height,
+                    _underline_height_value(
+                        options, frame_line_width, height))
+                extra = gap + thickness
             text_center = _seated_text_center(
-                midpoint, side, glyph_up, height, line_width)
+                midpoint, side, glyph_up, height, line_width,
+                label, _justification_value(
+                    options.get("text_justification",
+                                "middle_left")),
+                extra_clearance=extra)
         text_mesh = Mesh()
         label_width, _label_height, text_center = _add_justified_text(
             text_mesh, label, text_center, reading, glyph_up,
@@ -3159,6 +3382,13 @@ def _build_converted_group(kind, segments, text, options):
                      margin_ratio, symbol_scale, (b - a).length() * 0.45,
                      frame_line_width=frame_line_width,
                      arrow_angle=arrow_angle)
+        if options.get("underline_text_box"):
+            _add_text_box_underline(
+                mesh, text_center, reading, glyph_up, view_normal,
+                label_width, _label_height, frame_line_width,
+                height, color, max(line_height, extrusion),
+                underline_height=_underline_height_value(
+                    options, frame_line_width, height))
         for face in text_mesh.faces:
             result = mesh.add_face(face.vertices,
                                    hole_loops=face.holes or None)
@@ -3254,7 +3484,13 @@ def _build_converted_group(kind, segments, text, options):
                     "leader_end_arrow_normal_plane", True)),
                 arrow_angle=arrow_angle,
                 embrace_mode=_embrace_mode(options),
-                frame_fill_clearance=_fill_clearance(options))
+                frame_fill_clearance=_fill_clearance(options),
+                end_arrow_text_distance=_end_arrow_text_distance(
+                    options),
+                underline_text_box=bool(
+                    options.get("underline_text_box", False)),
+                underline_height=_underline_height_value(
+                    options, frame_line_width, height))
         else:
             # The end symbol follows
             # the final approach (curve tangent when curved).
@@ -3308,6 +3544,17 @@ def _build_converted_group(kind, segments, text, options):
                               options.get("view", "top")),
         "decimals": int(options.get("decimals", 2)),
         "unit_display": str(options.get("unit_display", "system")),
+        "end_arrow_text_distance": _end_arrow_text_distance(
+            options, margin_ratio * height * symbol_scale),
+        "underline_text_box": bool(
+            options.get("underline_text_box", False)),
+        "underline_height": _underline_height_value(
+                options, frame_line_width, height),
+        "frame_fill": bool(options.get("frame_fill", False)),
+        "frame_fill_color": list(_clean_rgb(
+            options.get("frame_fill_color", (1.0, 1.0, 1.0)))),
+        "frame_fill_clearance": _fill_clearance(options),
+        "frame_line_width": frame_line_width,
     }}
     if kind == "converted_leader":
         # The patterns, vertices and text offset are stored on
@@ -3356,6 +3603,13 @@ def _default_options() -> dict:
         "frame_fill": False,
         "frame_fill_color": [1.0, 1.0, 1.0],
         "frame_fill_clearance": 0.30,
+        # Historical gap at the default text height 0.10,
+        # text margin 0.60 and symbol scale 1: the drawing
+        # is unchanged until the distance is edited. Zero
+        # touches the text box.
+        "end_arrow_text_distance": 0.06,
+        "underline_text_box": False,
+        "underline_height": DEFAULT_UNDERLINE_HEIGHT,
         "font": SAFE_TEXT_FONTS[0],
         "color_mode": "custom",
         "color": list(COLOR),
@@ -3402,6 +3656,9 @@ _STYLE_PREFERENCE_KEYS = (
     "frame_fill",
     "frame_fill_color",
     "frame_fill_clearance",
+    "end_arrow_text_distance",
+    "underline_text_box",
+    "underline_height",
     "font",
     "color_mode",
     "color",
@@ -3983,6 +4240,16 @@ def _rebuild_generated_group(scene, group, viewport, data=None):
         "frame_fill_color": data.get(
             "frame_fill_color", [1.0, 1.0, 1.0]),
         "frame_fill_clearance": _fill_clearance(data),
+        "end_arrow_text_distance": _end_arrow_text_distance(
+            data, float(data.get("text_margin", 0.60))
+            * float(data.get("height", 0.10))
+            * float(data.get("symbol_scale", 1.0))),
+        "underline_text_box": bool(
+            data.get("underline_text_box", False)),
+        "underline_height": _underline_height_value(
+            data, data.get("frame_line_width",
+                           data.get("line_width")),
+            data.get("height")),
         "leader_shape": _leader_shape(data.get("leader_shape")),
         "leader_section_length": float(
             data.get("leader_section_length", 0.30)),
@@ -4091,7 +4358,17 @@ def selected_leader_info(app):
             "leader_end_arrow_normal_plane": bool(
                 data.get("leader_end_arrow_normal_plane", True)),
             "leader_embrace_mode": _embrace_mode_value(
-                data.get("leader_embrace_mode", "pair"))}
+                data.get("leader_embrace_mode", "pair")),
+            "end_arrow_text_distance": _end_arrow_text_distance(
+                data, float(data.get("text_margin", 0.60))
+                * float(data.get("height", 0.10))
+                * float(data.get("symbol_scale", 1.0))),
+            "underline_text_box": bool(
+                data.get("underline_text_box", False)),
+            "underline_height": _underline_height_value(
+                data, data.get("frame_line_width",
+                               data.get("line_width")),
+                data.get("height"))}
 
 
 def edit_leader_text(app) -> None:
@@ -4614,6 +4891,53 @@ class Dimensions3DPanel(QWidget):
         normal_row.addWidget(
             self.leader_end_arrow_normal_plane, 1)
         leader_layout.addLayout(normal_row)
+        self.end_arrow_text_distance = QDoubleSpinBox(self)
+        self.end_arrow_text_distance.setDecimals(4)
+        self.end_arrow_text_distance.setRange(0.0, 100.0)
+        self.end_arrow_text_distance.setSingleStep(0.01)
+        self.end_arrow_text_distance.setValue(0.06)
+        self.end_arrow_text_distance.setToolTip(
+            "Exact distance from the end arrow tip (or the "
+            "nearest dot edge) to the leader text box, "
+            "measured along the approach to the text. Zero "
+            "touches the box. The default 0.06 is the "
+            "historical margin gap at text height 0.10. "
+            "Frame and embrace end patterns contain the "
+            "text, so they do not use this distance. Saved "
+            "in the leader and in the file Style.")
+        self.underline_text_box = QCheckBox(
+            "Underline text box", self)
+        self.underline_text_box.setChecked(False)
+        self.underline_text_box.setToolTip(
+            "Draw a solid underline below the text box, "
+            "spanning its full width: the frame or embrace "
+            "extremes for those patterns, the measured "
+            "text block otherwise. Its height is set by "
+            "Underline height beside it. Saved in the "
+            "group and in the file Style.")
+        self.underline_height = QDoubleSpinBox(self)
+        self.underline_height.setDecimals(4)
+        self.underline_height.setRange(0.0001, 10.0)
+        self.underline_height.setSingleStep(0.0005)
+        self.underline_height.setValue(DEFAULT_UNDERLINE_HEIGHT)
+        self.underline_height.setToolTip(
+            "Height (solid thickness) of the underline "
+            "below the text box, in model units, with no "
+            "unit label. It is independent of Frame line "
+            "width. Saved in the group and in the file "
+            "Style; Update and Convert apply it.")
+        distance_row = compact(QHBoxLayout(), 8)
+        distance_form = make_form()
+        add_row(distance_form,
+                "End arrow distance from text:",
+                self.end_arrow_text_distance)
+        underline_form = make_form()
+        add_row(underline_form,
+                "Underline height:", self.underline_height)
+        distance_row.addLayout(distance_form, 1)
+        distance_row.addWidget(self.underline_text_box, 1)
+        distance_row.addLayout(underline_form, 1)
+        leader_layout.addLayout(distance_row)
         # Multiline: Enter starts a new line of leader text.
         # The whole block is measured and framed/embraced as
         # one box, lines justified by the CAD mode above.
@@ -4984,6 +5308,14 @@ class Dimensions3DPanel(QWidget):
             info.get("leader_embrace_mode", "pair"))
         if index >= 0:
             self.leader_embrace_mode.setCurrentIndex(index)
+        if info.get("end_arrow_text_distance") is not None:
+            self.end_arrow_text_distance.setValue(
+                float(info["end_arrow_text_distance"]))
+        self.underline_text_box.setChecked(bool(
+            info.get("underline_text_box", False)))
+        if info.get("underline_height") is not None:
+            self.underline_height.setValue(
+                float(info["underline_height"]))
         count = int(info["vertex_count"])
         if count >= 2:
             self.move_vertex.setRange(1, count)
@@ -5318,6 +5650,12 @@ class Dimensions3DPanel(QWidget):
         self._update_frame_fill_button()
         set_number(self.frame_fill_clearance,
                    "frame_fill_clearance")
+        set_number(self.end_arrow_text_distance,
+                   "end_arrow_text_distance")
+        if "underline_text_box" in prefs:
+            self.underline_text_box.setChecked(
+                bool(prefs["underline_text_box"]))
+        set_number(self.underline_height, "underline_height")
         if "font" in prefs:
             index = self.font.findData(_preferred_font(prefs["font"]))
             if index >= 0:
@@ -5672,6 +6010,11 @@ class Dimensions3DPanel(QWidget):
             "frame_fill_color": list(self._frame_fill_color),
             "frame_fill_clearance":
                 self.frame_fill_clearance.value(),
+            "end_arrow_text_distance":
+                self.end_arrow_text_distance.value(),
+            "underline_text_box":
+                self.underline_text_box.isChecked(),
+            "underline_height": self.underline_height.value(),
             "font": self.font.currentData(),
             "color_mode": self.color_mode.currentData(),
             "color": list(self._color),
