@@ -144,6 +144,53 @@ def _embrace_mode_value(value, fallback="pair") -> str:
     return value if value in _EMBRACE_MODE_VALUES else fallback
 
 
+# Where the leader end terminates on the text box: the eight
+# perimeter points of the box, top/middle/bottom by left/
+# center/right with no centre point. The box is the occupied
+# box of the end pattern: the frame or embrace extremes for
+# those patterns, the measured text block otherwise, with
+# the underline extending the bottom side when it is drawn.
+# Middle left is the panel default: on the usual approach
+# from the left it is exactly where the leader already
+# terminated. A group or style saved before this control
+# existed carries no value, and that absence keeps the
+# historical drawing exactly (approach-side middle, dot
+# criterion included) until Update or Convert applies the
+# panel value explicitly.
+END_ANCHORS = (
+    ("Top left", "top_left"),
+    ("Top center", "top_center"),
+    ("Top right", "top_right"),
+    ("Middle left", "middle_left"),
+    ("Middle right", "middle_right"),
+    ("Bottom left", "bottom_left"),
+    ("Bottom center", "bottom_center"),
+    ("Bottom right", "bottom_right"),
+)
+_END_ANCHOR_VALUES = {value for _label, value in END_ANCHORS}
+_END_ANCHOR_ALIASES = {
+    "tl": "top_left", "tc": "top_center", "tr": "top_right",
+    "ml": "middle_left", "mr": "middle_right",
+    "bl": "bottom_left", "bc": "bottom_center",
+    "br": "bottom_right",
+}
+
+
+def _end_anchor_value(value):
+    """Valid end anchor, or None for absent/invalid (legacy)."""
+    if value is None:
+        return None
+    value = str(value).strip().lower().replace(
+        "-", "_").replace(" ", "_")
+    value = _END_ANCHOR_ALIASES.get(value, value)
+    return value if value in _END_ANCHOR_VALUES else None
+
+
+def _end_anchor(options):
+    return _end_anchor_value(
+        (options or {}).get("leader_end_anchor"))
+
+
 def _arrow_angle_value(value, fallback=DEFAULT_ARROW_ANGLE) -> float:
     """Full arrow opening angle in degrees, safely bounded."""
     try:
@@ -907,6 +954,8 @@ def _outside_label_position(
     offset: float,
     text_height: float,
     extrusion: float,
+    reference_anchor: QVector3D | None = None,
+    legacy: bool = False,
 ) -> tuple[QVector3D, QVector3D]:
     """Label position for a callout, by the offset sign convention.
 
@@ -915,18 +964,36 @@ def _outside_label_position(
     object, above that same edge by the offset magnitude. This is
     the opposite displacement of the earlier convention, matching
     the edge dimension, point label and solid leader below.
+
+    The offset displacement lies inside the reference plane: the
+    label keeps the reference anchor depth along the plane normal
+    and moves only along the plane up axis. It never gains a
+    differentiated height out of that plane. The legacy form is
+    retained only to recognize an untouched stored callout end
+    created with the old front-depth plus normal-clearance lift.
     """
     _right, up, normal = view_basis
     anchor = min(
         points,
         key=lambda point: QVector3D.dotProduct(point, up),
     )
-    front_depth = max(QVector3D.dotProduct(point, normal) for point in points)
-    anchor_on_front = anchor + normal * (
-        front_depth - QVector3D.dotProduct(anchor, normal)
-    )
     clearance = max(abs(offset), text_height * 0.25, extrusion)
-    text_base = anchor_on_front + normal * clearance
+    if legacy:
+        front_depth = max(
+            QVector3D.dotProduct(point, normal) for point in points)
+        anchor_on_front = anchor + normal * (
+            front_depth - QVector3D.dotProduct(anchor, normal)
+        )
+        text_base = anchor_on_front + normal * clearance
+        plane_anchor = anchor_on_front
+    else:
+        plane_anchor = (
+            reference_anchor if reference_anchor is not None else anchor)
+        # Preserve the historical in-plane coordinates of the
+        # bounds anchor, projected along the normal into the
+        # reference plane through the reference anchor.
+        text_base = anchor + normal * QVector3D.dotProduct(
+            plane_anchor - anchor, normal)
     if offset >= 0.0:
         # Outside: below the lower edge, clear of the object.
         text_base -= up * (clearance + text_height)
@@ -934,7 +1001,7 @@ def _outside_label_position(
         # Inside: above the lower edge by the offset magnitude,
         # so the text sits over the object instead of outside it.
         text_base += up * abs(offset)
-    return anchor_on_front, text_base
+    return plane_anchor, text_base
 
 
 def _set_face_color(face, color: tuple[float, float, float] | None) -> None:
@@ -1926,7 +1993,6 @@ def _leader_draw_points(points, anchor, options, normal=None, up=None):
     Hidden keeps the stored vertices for arrows/text but
     draws no line.
     """
-    shape = _leader_shape((options or {}).get("leader_shape"))
     if len(points) < 2:
         return list(points)
     if anchor is not None and len(points) == 2:
@@ -1939,7 +2005,22 @@ def _leader_draw_points(points, anchor, options, normal=None, up=None):
         path = list(points)
         if anchor is not None and (anchor - path[-1]).length() > 1e-9:
             path.append(anchor)
-    if shape != "tangential_curve":
+    return _leader_draw_path(path, options, normal, up)
+
+
+def _leader_draw_path(path, options, normal=None, up=None):
+    """Drawn points for an explicit leader path.
+
+    The path already ends where the leader line terminates:
+    the historical text anchor, or the end-anchor point on
+    the text box (the arrow base for an end arrow, the near
+    dot edge for a dot) when an end anchor is chosen. A
+    tangential curve is sampled span by span through every
+    path point, tangent to the final approach at the text.
+    """
+    shape = _leader_shape((options or {}).get("leader_shape"))
+    path = list(path)
+    if len(path) < 2 or shape != "tangential_curve":
         return path
     bulge = float((options or {}).get("leader_curve_bulge", 0.18))
     total_segments = int(
@@ -2008,7 +2089,8 @@ def _leader_arrow_axes(points, anchor, normal, up,
     return arrow_dir, start_inward, start_side, extent
 
 def _add_leader_segments(mesh, points, anchor, line_width, color,
-                         line_height, side, normal, options=None):
+                         line_height, side, normal, options=None,
+                         path=None):
     """Draw leader segments plus the stretch to the text anchor.
 
     Moving only the text changes the anchor, not the stored
@@ -2017,9 +2099,13 @@ def _add_leader_segments(mesh, points, anchor, line_width, color,
     the symbol and text disconnect from the line. In the
     sectionable-lines shape the same path is drawn as
     separate solid sections with gaps; vertices, arrows
-    and text stay where they are.
+    and text stay where they are. An explicit ``path`` is
+    drawn as given: it already ends at the termination
+    point chosen by the end anchor.
     """
-    if anchor is not None and len(points) == 2:
+    if path is not None:
+        path = list(path)
+    elif anchor is not None and len(points) == 2:
         path = [points[0], anchor]
     else:
         path = list(points)
@@ -2040,32 +2126,173 @@ def _add_leader_segments(mesh, points, anchor, line_width, color,
     return segments
 
 
-def _add_leader_text(mesh, line_end, text_dir, side, normal, label,
-                     height, extrusion, font_family, color, end_pattern,
-                     line_width, line_height,
-                     margin_ratio=0.60, symbol_scale=1.0,
-                     arrow_dir=None, justification="middle_left",
-                     frame_line_width=None, frame_fill_color=None,
-                     end_arrow_normal_plane=True,
-                     arrow_angle=DEFAULT_ARROW_ANGLE,
-                     embrace_mode="pair",
-                     frame_fill_clearance=0.30,
-                     end_arrow_text_distance=None,
-                     underline_text_box=False,
-                     underline_height=None):
-    """Place leader text after the end symbol, sized to fit it.
+def _leader_approach_origin(points, text_offset=None):
+    """Vertex the final approach to the text is measured from.
+
+    A two-vertex leader approaches from its origin. With a
+    stored text offset the last stored vertex stays a bend
+    and the approach runs from it to the moved text; with
+    no offset the last vertex is the nominal text end, so
+    the approach runs from the vertex before it.
+    """
+    if len(points) == 2:
+        return points[0]
+    if text_offset is not None and text_offset.length() > 1e-9:
+        return points[-1]
+    return points[-2]
+
+
+def _leader_route(points, nominal_anchor, prepared, options,
+                  normal, up, text_offset=None):
+    """(path, drawn points, termination) for one leader.
+
+    Without a chosen end anchor this is the historical
+    route to the nominal text anchor, unchanged. With one,
+    the path ends at the prepared termination point: the
+    anchor point on the text box for frame, embrace and
+    none patterns, the arrow base for an end arrow and the
+    near dot edge for a dot. Stored vertices are never
+    overwritten; with no text offset the last vertex is the
+    nominal text end and the termination replaces it in the
+    drawn path only, so the final segment runs straight to
+    the chosen point instead of elbowing inside the box.
+    With a text offset the last vertex stays a bend and the
+    final segment stretches from it to the termination.
+    """
+    if prepared is None or prepared.get("end_anchor") is None:
+        draw = _leader_draw_points(
+            points, nominal_anchor, options, normal, up)
+        if len(points) == 2:
+            path = [points[0], nominal_anchor]
+        else:
+            path = list(points)
+            if (nominal_anchor - path[-1]).length() > 1e-9:
+                path.append(nominal_anchor)
+        return path, draw, nominal_anchor
+    termination = prepared["termination"]
+    if len(points) == 2:
+        path = [points[0], termination]
+    elif text_offset is not None and text_offset.length() > 1e-9:
+        path = list(points) + [termination]
+    else:
+        path = list(points[:-1]) + [termination]
+    draw = _leader_draw_path(path, options, normal, up)
+    return path, draw, termination
+
+
+def _leader_start_axes(path, draw, options, normal, up):
+    """Origin arrow axes along the first drawn segment.
+
+    Used when an end anchor reroutes the path: a two-vertex
+    leader then runs origin to termination, and its origin
+    arrow follows that segment (the curve tangent at the
+    origin for a tangential curve), staying internal to the
+    drawn line. Without an end anchor the historical axes
+    are used instead, unchanged.
+    """
+    first_dir = _unit(path[1] - path[0])
+    if (_leader_shape((options or {}).get("leader_shape"))
+            == "tangential_curve" and draw and len(draw) >= 2):
+        first_dir = _unit(draw[1] - draw[0])
+    side = up - first_dir * QVector3D.dotProduct(up, first_dir)
+    if side.length() <= 1e-8:
+        side = QVector3D.crossProduct(normal, first_dir)
+    extent = (path[1] - path[0]).length() * 0.95
+    return first_dir, _unit(side), extent
+
+
+def _end_anchor_point(center, reading, side, width, height,
+                      anchor, pattern, layout,
+                      underline_drop=0.0):
+    """Chosen perimeter point of the occupied text box.
+
+    ``width`` and ``height`` are the occupied box extremes:
+    frame or embrace total width and box height for those
+    patterns, the measured text block otherwise. Ellipse
+    and rounded-rectangle corners land on the curve itself,
+    not on the bounding-box corner floating outside it.
+    When an underline is drawn, ``underline_drop`` (its gap
+    plus thickness) extends the bottom side to the underline
+    bottom edge, so a bottom anchor terminates on the
+    underline instead of crossing it; top and middle points
+    do not move.
+    """
+    vertical, horizontal = _justification_parts(anchor)
+    x = horizontal * width * 0.5
+    if vertical > 0:
+        y = height * 0.5
+    elif vertical < 0:
+        y = -(height * 0.5 + max(0.0, float(underline_drop or 0.0)))
+    else:
+        y = 0.0
+    if vertical != 0 and horizontal != 0 and underline_drop <= 0.0:
+        if pattern == "ellipse":
+            angle = math.atan2(vertical * height,
+                               horizontal * width)
+            x = math.cos(angle) * width * 0.5
+            y = math.sin(angle) * height * 0.5
+            # atan2 quadrant already carries both signs; the
+            # cosine/sine pair lands on the ellipse toward
+            # the chosen corner.
+        elif pattern == "rounded_rectangle":
+            radius = min(float(layout.get("radius") or 0.0),
+                         width * 0.5, height * 0.5)
+            if radius > 1e-9:
+                inset = radius * (1.0 - math.sqrt(0.5))
+                x = horizontal * (width * 0.5 - inset)
+                y = vertical * (height * 0.5 - inset)
+    return center + reading * x + side * y
+
+
+def _prepare_leader_text(line_end, text_dir, side, normal, label,
+                         height, extrusion, font_family, color,
+                         end_pattern, line_width, line_height,
+                         margin_ratio=0.60, symbol_scale=1.0,
+                         arrow_dir=None, justification="middle_left",
+                         frame_line_width=None, frame_fill_color=None,
+                         end_arrow_normal_plane=True,
+                         arrow_angle=DEFAULT_ARROW_ANGLE,
+                         embrace_mode="pair",
+                         frame_fill_clearance=0.30,
+                         end_arrow_text_distance=None,
+                         underline_text_box=False,
+                         underline_height=None,
+                         end_anchor=None, approach_origin=None):
+    """Measure leader text and place its end assembly.
 
     The text may have several lines. It is measured first as one
     block, so a frame contains every line, an embrace pattern
     pairs around the whole block (or shows only its start
-    symbol), and an arrow or dot stands
-    before it at the chosen distance from the text box
-    (the historical margin gap when none is given),
-    centred on the block. An
-    arrow or dot is rotated to ``arrow_dir`` -- the current
+    symbol), and an arrow stands before it at the chosen
+    distance from the text box (the historical margin gap
+    when none is given), centred on the block. A dot is
+    read as ordinary text punctuation instead: the text
+    starts a little to its right, with the middle of the
+    first line level with the dot centre, so the top-left
+    of the block never falls below the dot on a diagonal
+    approach. An arrow or dot is rotated to ``arrow_dir``
+    -- the current
     approach from the leader to the moved text -- while the
     glyphs keep the readable axis and never rotate or mirror.
-    Returns the total width occupied after the line end.
+
+    The text box itself never moves for the end anchor: with
+    a chosen ``end_anchor`` the leader termination reroutes
+    to that perimeter point of the occupied box (frame or
+    embrace extremes, measured text block otherwise, the
+    underline extending the bottom side). Frame, embrace
+    and none patterns terminate on the point itself; an end
+    arrow tip stops the End arrow distance short of it
+    along the final approach from ``approach_origin``, its
+    base centre becoming the line termination; a dot stops
+    its near edge that distance short of it, except that
+    middle left on a left approach and middle right on a
+    right approach keep the dot criterion above exactly.
+    No end anchor (a group saved before the control) keeps
+    the historical termination at ``line_end`` exactly.
+
+    Returns the placement dict consumed by
+    ``_draw_leader_text`` and ``_leader_route``; ``total``
+    is the width occupied after the line end.
     """
     # text_dir only says on which side of the line end the text
     # block sits. The glyphs always run along the reading axis
@@ -2104,6 +2331,9 @@ def _add_leader_text(mesh, line_end, text_dir, side, normal, label,
     # from its historical middle-left placement so the chosen
     # attachment point stays on the same anchor. Symbol and
     # text move together, so a frame never loses its text.
+    # The end anchor is independent of this: it moves only
+    # where the leader terminates on the placed box, never
+    # the box or its justification.
     if pattern in FRAME_PATTERNS or pattern in EMBRACE_PATTERNS:
         delta = _justification_delta(
             reading, side, layout["total_width"],
@@ -2115,19 +2345,20 @@ def _add_leader_text(mesh, line_end, text_dir, side, normal, label,
     underline_center = None
     underline_width = text_width
     underline_box_height = text_block_height
+    block_center = None
+    symbol_center = None
+    symbol_axis = None
+    symbol_side = None
+    symbol_normal = None
+    symbol_width = 0.0
+    gap = None
     if pattern in FRAME_PATTERNS:
         total = layout["total_width"]
         text_center = line_end + placement * (total * 0.5) + delta
+        block_center = text_center
         underline_center = text_center
         underline_width = total
         underline_box_height = layout["box_height"]
-        _add_centered_symbol(
-            mesh, text_center, reading, side, normal,
-            pattern, layout, line_width, line_height,
-            color, fill_color=frame_fill_color,
-            fill_clearance=fill_clearance,
-            fill_text_width=text_width,
-            fill_text_height=text_block_height)
     elif pattern in EMBRACE_PATTERNS:
         glyph = layout["glyph_width"]
         total = layout["total_width"]
@@ -2142,27 +2373,6 @@ def _add_leader_text(mesh, line_end, text_dir, side, normal, label,
             text_center = block_center + reading * (glyph * 0.5)
         else:
             text_center = block_center
-        if frame_fill_color is not None:
-            # Clipped by the pattern: the plate edge follows
-            # the brace/bracket/parenthesis/bar glyph, with
-            # the clearance gap around the text block.
-            plate = _embrace_fill_loop(
-                block_center, reading, side, pattern, layout,
-                text_width, text_block_height, fill_clearance,
-                embrace_mode)
-            _add_prism(mesh, plate, normal,
-                       max(line_height, line_width) * 0.6,
-                       frame_fill_color)
-        _add_centered_symbol(
-            mesh, block_center - reading * (total * 0.5 - glyph * 0.5),
-            reading, side, normal, pattern, layout, line_width,
-            line_height, color, sign=-1.0)
-        if embrace_mode != "start_only":
-            _add_centered_symbol(
-                mesh,
-                block_center + reading * (total * 0.5 - glyph * 0.5),
-                reading, side, normal, pattern, layout, line_width,
-                line_height, color, sign=1.0)
     elif pattern in {"open_arrow", "closed_arrow", "open_dot",
                      "closed_dot"}:
         symbol_width = layout["width"]
@@ -2192,45 +2402,268 @@ def _add_leader_text(mesh, line_end, text_dir, side, normal, label,
             axis, symbol_side, symbol_normal = _plane_frame(
                 arrow_dir if arrow_dir is not None else placement,
                 side, normal)
-        _add_centered_symbol(
-            mesh, line_end + axis * (symbol_width * 0.5), axis,
-            symbol_side, symbol_normal, pattern, layout, line_width,
-            line_height, color,
-            arrow_normal_plane=end_arrow_normal_plane)
-        # The block centre lies on the same approach axis, past
-        # the symbol tip. Placing it only horizontally from the
-        # anchor left a diagonal arrow pointing away from the
-        # text at creation. Glyphs still run on the reading
-        # axis, so the block itself never rotates or mirrors.
-        half_extent = (
-            abs(QVector3D.dotProduct(reading, axis))
-            * text_width * 0.5
-            + abs(QVector3D.dotProduct(side, axis))
-            * text_block_height * 0.5)
-        text_center = line_end + axis * (
-            symbol_width + gap + half_extent
-            - QVector3D.dotProduct(delta, axis)) + delta
+        symbol_axis = axis
+        symbol_center = line_end + axis * (symbol_width * 0.5)
+        if pattern in {"open_dot", "closed_dot"}:
+            # A dot reads as the start of ordinary text, not
+            # as an arrowhead: the block begins just beside
+            # it on the reading side, with the middle of the
+            # first line level with the dot centre. Following
+            # the diagonal approach axis instead dragged the
+            # whole block down past the dot, leaving its
+            # top-left corner below the point. The first
+            # line centre sits half the extra block height
+            # above the block centre, hence the drop below;
+            # the block top then stays half a text height
+            # above the dot centre however many lines follow.
+            # Justification still aligns the lines inside the
+            # block, but it does not move this start, or a
+            # top mode would hang the block below the dot.
+            toward_text = reading if QVector3D.dotProduct(
+                placement, reading) >= 0 else -reading
+            text_center = (
+                symbol_center
+                + toward_text * (symbol_width * 0.5 + gap
+                                 + text_width * 0.5)
+                - side * ((text_block_height - height) * 0.5))
+        else:
+            # The block centre lies on the same approach axis,
+            # past the symbol tip. Placing it only horizontally
+            # from the anchor left a diagonal arrow pointing
+            # away from the text at creation. Glyphs still run
+            # on the reading axis, so the block itself never
+            # rotates or mirrors.
+            half_extent = (
+                abs(QVector3D.dotProduct(reading, axis))
+                * text_width * 0.5
+                + abs(QVector3D.dotProduct(side, axis))
+                * text_block_height * 0.5)
+            text_center = line_end + axis * (
+                symbol_width + gap + half_extent
+                - QVector3D.dotProduct(delta, axis)) + delta
         underline_center = text_center
     else:
         total = text_width
         text_center = (line_end + placement * (text_width * 0.5)
                        + delta)
+        block_center = text_center
         underline_center = text_center
-    if underline_text_box:
+    # Occupied box the end anchor is read on.
+    if pattern in FRAME_PATTERNS or pattern in EMBRACE_PATTERNS:
+        occupied_center = block_center
+        occupied_width = total
+        occupied_height = layout["box_height"]
+    else:
+        occupied_center = text_center
+        occupied_width = text_width
+        occupied_height = text_block_height
+    end_anchor = _end_anchor_value(end_anchor)
+    anchor_point = None
+    termination = line_end
+    end_axis = symbol_axis
+    if end_anchor is not None:
+        underline_drop = 0.0
+        if underline_text_box:
+            underline_gap, underline_thickness = \
+                _underline_metrics(
+                    frame_line_width or line_width, height,
+                    underline_height)
+            underline_drop = underline_gap + underline_thickness
+        anchor_point = _end_anchor_point(
+            occupied_center, reading, side, occupied_width,
+            occupied_height, end_anchor, pattern, layout,
+            underline_drop)
+        if pattern in {"open_arrow", "closed_arrow"}:
+            approach = None
+            if approach_origin is not None:
+                approach = anchor_point - approach_origin
+            if approach is None or approach.length() <= 1e-9:
+                approach = symbol_axis
+            axis, symbol_side, symbol_normal = _arrow_frame(
+                approach, side, normal, end_arrow_normal_plane)
+            symbol_axis = axis
+            end_axis = axis
+            # Tip stops the End arrow distance short of the
+            # chosen point; the line terminates at the base
+            # centre, connected to the arrow as before.
+            tip = anchor_point - axis * gap
+            symbol_center = tip - axis * (symbol_width * 0.5)
+            termination = tip - axis * symbol_width
+        elif pattern in {"open_dot", "closed_dot"}:
+            # The dot criterion is the middle point of the
+            # side the text starts from: middle left on a
+            # left approach, middle right on a right one.
+            # Those two keep the historical dot placement
+            # exactly; every other anchor places the dot
+            # beside the chosen point, its near edge the End
+            # arrow distance from it.
+            criterion = (
+                (end_anchor == "middle_left"
+                 and QVector3D.dotProduct(placement, reading) >= 0)
+                or (end_anchor == "middle_right"
+                    and QVector3D.dotProduct(placement, reading) < 0))
+            if not criterion:
+                approach = None
+                if approach_origin is not None:
+                    approach = anchor_point - approach_origin
+                if approach is None or approach.length() <= 1e-9:
+                    approach = symbol_axis
+                axis, symbol_side, symbol_normal = _plane_frame(
+                    approach, side, normal)
+                symbol_axis = axis
+                end_axis = axis
+                symbol_center = anchor_point - axis * (
+                    gap + symbol_width * 0.5)
+                termination = anchor_point - axis * (
+                    gap + symbol_width)
+        else:
+            # Frame, embrace and none: the leader line itself
+            # terminates on the chosen point of the box.
+            termination = anchor_point
+            if approach_origin is not None:
+                approach = anchor_point - approach_origin
+                if approach.length() > 1e-9:
+                    end_axis = _unit(approach)
+    return {
+        "pattern": pattern, "layout": layout, "total": total,
+        "text_mesh": text_mesh, "text_width": text_width,
+        "text_block_height": text_block_height,
+        "text_center": text_center, "block_center": block_center,
+        "reading": reading, "side": side, "normal": normal,
+        "placement": placement, "embrace_mode": embrace_mode,
+        "fill_clearance": fill_clearance,
+        "symbol_center": symbol_center,
+        "symbol_axis": symbol_axis, "symbol_side": symbol_side,
+        "symbol_normal": symbol_normal,
+        "symbol_width": symbol_width, "gap": gap,
+        "underline_center": underline_center,
+        "underline_width": underline_width,
+        "underline_box_height": underline_box_height,
+        "occupied_center": occupied_center,
+        "occupied_width": occupied_width,
+        "occupied_height": occupied_height,
+        "end_anchor": end_anchor, "anchor_point": anchor_point,
+        "termination": termination, "end_axis": end_axis,
+        "line_end": line_end, "color": color,
+        "line_width": line_width, "line_height": line_height,
+        "height": height, "extrusion": extrusion,
+        "frame_line_width": frame_line_width,
+        "frame_fill_color": frame_fill_color,
+        "end_arrow_normal_plane": end_arrow_normal_plane,
+        "underline_text_box": underline_text_box,
+        "underline_height": underline_height,
+    }
+
+
+def _draw_leader_text(mesh, prepared):
+    """Draw a prepared leader end assembly into ``mesh``."""
+    pattern = prepared["pattern"]
+    layout = prepared["layout"]
+    reading = prepared["reading"]
+    side = prepared["side"]
+    normal = prepared["normal"]
+    color = prepared["color"]
+    line_width = prepared["line_width"]
+    line_height = prepared["line_height"]
+    text_center = prepared["text_center"]
+    if pattern in FRAME_PATTERNS:
+        _add_centered_symbol(
+            mesh, text_center, reading, side, normal,
+            pattern, layout, line_width, line_height,
+            color, fill_color=prepared["frame_fill_color"],
+            fill_clearance=prepared["fill_clearance"],
+            fill_text_width=prepared["text_width"],
+            fill_text_height=prepared["text_block_height"])
+    elif pattern in EMBRACE_PATTERNS:
+        glyph = layout["glyph_width"]
+        total = layout["total_width"]
+        block_center = prepared["block_center"]
+        if prepared["frame_fill_color"] is not None:
+            # Clipped by the pattern: the plate edge follows
+            # the brace/bracket/parenthesis/bar glyph, with
+            # the clearance gap around the text block.
+            plate = _embrace_fill_loop(
+                block_center, reading, side, pattern, layout,
+                prepared["text_width"],
+                prepared["text_block_height"],
+                prepared["fill_clearance"],
+                prepared["embrace_mode"])
+            _add_prism(mesh, plate, normal,
+                       max(line_height, line_width) * 0.6,
+                       prepared["frame_fill_color"])
+        _add_centered_symbol(
+            mesh, block_center - reading * (total * 0.5 - glyph * 0.5),
+            reading, side, normal, pattern, layout, line_width,
+            line_height, color, sign=-1.0)
+        if prepared["embrace_mode"] != "start_only":
+            _add_centered_symbol(
+                mesh,
+                block_center + reading * (total * 0.5 - glyph * 0.5),
+                reading, side, normal, pattern, layout, line_width,
+                line_height, color, sign=1.0)
+    elif pattern in {"open_arrow", "closed_arrow", "open_dot",
+                     "closed_dot"}:
+        _add_centered_symbol(
+            mesh, prepared["symbol_center"],
+            prepared["symbol_axis"], prepared["symbol_side"],
+            prepared["symbol_normal"], pattern, layout,
+            line_width, line_height, color,
+            arrow_normal_plane=prepared[
+                "end_arrow_normal_plane"])
+    if prepared["underline_text_box"]:
         _add_text_box_underline(
-            mesh, underline_center, reading, side, normal,
-            underline_width, underline_box_height,
-            frame_line_width or line_width, height, color,
-            max(line_height, extrusion),
-            underline_height=underline_height)
+            mesh, prepared["underline_center"], reading, side,
+            normal, prepared["underline_width"],
+            prepared["underline_box_height"],
+            prepared["frame_line_width"] or line_width,
+            prepared["height"], color,
+            max(line_height, prepared["extrusion"]),
+            underline_height=prepared["underline_height"])
     # The multiline block is already centred on its own centre.
-    for face in text_mesh.faces:
+    for face in prepared["text_mesh"].faces:
         outer = [point + text_center for point in face.vertices]
         holes = [[point + text_center for point in hole]
                  for hole in face.holes]
         result = mesh.add_face(outer, hole_loops=holes or None)
         _set_face_color(result, color)
-    return total
+    return prepared["total"]
+
+
+def _add_leader_text(mesh, line_end, text_dir, side, normal, label,
+                     height, extrusion, font_family, color, end_pattern,
+                     line_width, line_height,
+                     margin_ratio=0.60, symbol_scale=1.0,
+                     arrow_dir=None, justification="middle_left",
+                     frame_line_width=None, frame_fill_color=None,
+                     end_arrow_normal_plane=True,
+                     arrow_angle=DEFAULT_ARROW_ANGLE,
+                     embrace_mode="pair",
+                     frame_fill_clearance=0.30,
+                     end_arrow_text_distance=None,
+                     underline_text_box=False,
+                     underline_height=None,
+                     end_anchor=None, approach_origin=None):
+    """Place leader text after the end symbol, sized to fit it.
+
+    Thin wrapper over ``_prepare_leader_text`` and
+    ``_draw_leader_text`` for callers that do not reroute
+    the leader line; returns the total width occupied after
+    the line end.
+    """
+    prepared = _prepare_leader_text(
+        line_end, text_dir, side, normal, label, height,
+        extrusion, font_family, color, end_pattern, line_width,
+        line_height, margin_ratio, symbol_scale, arrow_dir,
+        justification, frame_line_width=frame_line_width,
+        frame_fill_color=frame_fill_color,
+        end_arrow_normal_plane=end_arrow_normal_plane,
+        arrow_angle=arrow_angle, embrace_mode=embrace_mode,
+        frame_fill_clearance=frame_fill_clearance,
+        end_arrow_text_distance=end_arrow_text_distance,
+        underline_text_box=underline_text_box,
+        underline_height=underline_height,
+        end_anchor=end_anchor, approach_origin=approach_origin)
+    return _draw_leader_text(mesh, prepared)
 
 def _text_width(mesh: Mesh) -> tuple[float, float]:
     xs = [vertex.position.x() for vertex in mesh.vertices]
@@ -2522,9 +2955,9 @@ def _add_point_label(mesh: Mesh, center: QVector3D, label: str,
     )
     if show_line:
         # The leader vertices are explicit and stored on the
-        # group, so one vertex, the whole line or only the text
-        # can be moved later and survive Update. The text sits
-        # after the last vertex plus its own stored offset.
+        # group, so the start point, the whole line or only
+        # the text can be moved later and survive Update. The
+        # text sits after the last vertex plus its offset.
         points = [QVector3D(point) for point in (leader_points or [])]
         if len(points) < 2:
             first = leader_start if leader_start is not None else center
@@ -2533,11 +2966,13 @@ def _add_point_label(mesh: Mesh, center: QVector3D, label: str,
         anchor = points[-1] + (
             text_offset or QVector3D(0.0, 0.0, 0.0))
         opts = leader_options or {}
-        draw = _leader_draw_points(points, anchor, opts, normal, up)
-        if opts.get("leader_shape") != "hidden":
-            _add_leader_segments(mesh, draw, anchor, line_width,
-                                 color, line_height, up, normal, opts)
-        if len(draw) >= 2:
+        # Historical approach first: it places the text box.
+        # A chosen end anchor then reroutes only the line
+        # termination (and end symbol) to its point on that
+        # box; no anchor keeps the historical route exactly.
+        legacy_draw = _leader_draw_points(
+            points, anchor, opts, normal, up)
+        if len(legacy_draw) >= 2:
             arrow_dir, start_inward, start_side, extent = \
                 _leader_arrow_axes(
                     points, anchor, normal, up, start_pattern,
@@ -2545,7 +2980,42 @@ def _add_point_label(mesh: Mesh, center: QVector3D, label: str,
                         "leader_start_arrow_normal_plane", False)),
                     bool(opts.get(
                         "leader_end_arrow_normal_plane", True)),
-                    draw, opts)
+                    legacy_draw, opts)
+            text_dir = right if QVector3D.dotProduct(
+                arrow_dir, right) >= 0 else -right
+            prepared = _prepare_leader_text(
+                anchor, text_dir, up, normal, label, height,
+                extrusion, font_family, color, end_pattern,
+                line_width, line_height or line_width,
+                margin_ratio, symbol_scale, arrow_dir,
+                justification,
+                frame_line_width=frame_line_width,
+                frame_fill_color=frame_fill_color,
+                end_arrow_normal_plane=bool(opts.get(
+                    "leader_end_arrow_normal_plane", True)),
+                arrow_angle=arrow_angle,
+                embrace_mode=_embrace_mode(opts),
+                frame_fill_clearance=_fill_clearance(opts),
+                end_arrow_text_distance=_end_arrow_text_distance(
+                    opts),
+                underline_text_box=bool(
+                    opts.get("underline_text_box", False)),
+                underline_height=_underline_height_value(
+                    opts, frame_line_width or line_width, height),
+                end_anchor=_end_anchor(opts),
+                approach_origin=_leader_approach_origin(
+                    points, text_offset))
+            path, draw, termination = _leader_route(
+                points, anchor, prepared, opts, normal, up,
+                text_offset)
+            if opts.get("leader_shape") != "hidden":
+                _add_leader_segments(
+                    mesh, draw, termination, line_width, color,
+                    line_height, up, normal, opts, path=draw)
+            if prepared["end_anchor"] is not None:
+                start_inward, start_side, extent = \
+                    _leader_start_axes(
+                        path, draw, opts, normal, up)
             _add_pattern(mesh, draw[0], start_inward, start_side, normal,
                          start_pattern, height, line_width,
                          line_height or line_width, color,
@@ -2556,25 +3026,7 @@ def _add_point_label(mesh: Mesh, center: QVector3D, label: str,
                              False)),
                          fill_color=frame_fill_color,
                          arrow_angle=arrow_angle)
-            text_dir = right if QVector3D.dotProduct(
-                arrow_dir, right) >= 0 else -right
-            _add_leader_text(
-                mesh, anchor, text_dir, up, normal, label, height,
-                extrusion, font_family, color, end_pattern, line_width,
-                line_height or line_width, margin_ratio, symbol_scale,
-                arrow_dir, justification,
-                frame_line_width=frame_line_width,
-                frame_fill_color=frame_fill_color,
-                end_arrow_normal_plane=bool(opts.get(
-                    "leader_end_arrow_normal_plane", True)),
-                arrow_angle=arrow_angle,
-                embrace_mode=_embrace_mode(opts),
-                frame_fill_clearance=_fill_clearance(opts),
-                end_arrow_text_distance=_end_arrow_text_distance(opts),
-                underline_text_box=bool(
-                    opts.get("underline_text_box", False)),
-                underline_height=_underline_height_value(
-                    opts, frame_line_width or line_width, height))
+            _draw_leader_text(mesh, prepared)
             return
     _width, _bh, _center = _add_justified_text(
         mesh, label,
@@ -2745,6 +3197,14 @@ def _store_leader_fields(data, options, frame_line_width):
     data["leader_end_arrow_normal_plane"] = bool(
         options.get("leader_end_arrow_normal_plane", True))
     data["leader_embrace_mode"] = _embrace_mode(options)
+    # Only a chosen end anchor is stored. Absence is the
+    # historical drawing, so rebuilding a group saved before
+    # the control existed must not invent the panel default
+    # and reroute its termination.
+    if _end_anchor(options) is not None:
+        data["leader_end_anchor"] = _end_anchor(options)
+    else:
+        data.pop("leader_end_anchor", None)
     data["frame_fill_clearance"] = _fill_clearance(options)
     data["end_arrow_text_distance"] = _end_arrow_text_distance(
         options, float(options.get("text_margin", 0.60))
@@ -2829,10 +3289,12 @@ def _build_measurement_group(kind: str, references: list[dict],
                 view_basis,
             )
             # Positive offset leads outside the object, negative
-            # inside it: opposite to the view up direction.
+            # inside it: opposite to the view up direction. The
+            # displacement stays inside the reference plane, so
+            # the label keeps the leader start depth along the
+            # plane normal instead of gaining a separate height.
             leader_end = leader_start - view_basis[1] * offset
-            clearance = max(extrusion, height * 0.25)
-            label_position = leader_end + view_basis[2] * clearance
+            label_position = leader_end
         stored_points = _stored_points(options.get("leader_points"))
         if len(stored_points) < 2:
             first = leader_start if leader_start is not None else center
@@ -2988,7 +3450,8 @@ def _build_callout_group(
     extrusion = float(options["extrusion"])
     offset = float(options.get("offset", height * 1.5))
     _bounds_anchor, label_center = _outside_label_position(
-        points, options["view_basis"], offset, height, extrusion
+        points, options["view_basis"], offset, height, extrusion,
+        anchor,
     )
     color_mode = str(options.get("color_mode", "custom"))
     color = None
@@ -3013,15 +3476,47 @@ def _build_callout_group(
     stored_points = _stored_points(options.get("leader_points"))
     if len(stored_points) < 2:
         stored_points = [anchor, label_center]
+    else:
+        # An untouched callout end created before the offset was
+        # kept inside the reference plane sits at the old front
+        # depth plus a normal clearance. Recognize that exact
+        # generated end (or the current in-plane generated end)
+        # and re-place it from the current offset, still inside
+        # the plane. An explicitly moved vertex does not match
+        # either generated position and is preserved exactly.
+        legacy_placement = options.get(
+            "_legacy_offset_placement") or {}
+        legacy_offset = float(
+            legacy_placement.get("offset", offset))
+        legacy_height = float(
+            legacy_placement.get("height", height))
+        legacy_extrusion = float(
+            legacy_placement.get("extrusion", extrusion))
+        old_bounds_anchor, old_label_center = \
+            _outside_label_position(
+                points, options["view_basis"], legacy_offset,
+                legacy_height, legacy_extrusion, anchor,
+                legacy=True)
+        _legacy_anchor, legacy_label_center = \
+            _outside_label_position(
+                points, options["view_basis"], legacy_offset,
+                legacy_height, legacy_extrusion, anchor)
+        if ((stored_points[-1] - old_label_center).length() <= 1e-5
+                or (stored_points[-1]
+                    - legacy_label_center).length() <= 1e-5):
+            if (stored_points[0]
+                    - old_bounds_anchor).length() <= 1e-5:
+                stored_points[0] = anchor
+            stored_points[-1] = label_center
     text_offset = _stored_vector(options.get("leader_text_offset"))
     if options.get("show_lines", True):
         anchor = stored_points[-1] + text_offset
-        draw = _leader_draw_points(stored_points, anchor, options, normal, up)
-        if shape != "hidden":
-            _add_leader_segments(mesh, draw, anchor,
-                                 line_width, color, line_height,
-                                 up, normal, options)
-        if len(draw) >= 2:
+        # Historical approach places the text box; a chosen
+        # end anchor reroutes only the termination to its
+        # point on that box, as in _add_point_label.
+        legacy_draw = _leader_draw_points(
+            stored_points, anchor, options, normal, up)
+        if len(legacy_draw) >= 2:
             arrow_dir, start_inward, start_side, extent = \
                 _leader_arrow_axes(
                     stored_points, anchor, normal, up,
@@ -3030,26 +3525,17 @@ def _build_callout_group(
                         "leader_start_arrow_normal_plane", False)),
                     bool(options.get(
                         "leader_end_arrow_normal_plane", True)),
-                    draw, options)
-            _add_pattern(mesh, draw[0], start_inward,
-                         start_side, normal,
-                         start_pattern, height, line_width, line_height,
-                         color, margin_ratio, symbol_scale, extent,
-                         frame_line_width=frame_line_width,
-                         arrow_normal_plane=bool(options.get(
-                             "leader_start_arrow_normal_plane",
-                             False)),
-                         fill_color=frame_fill_color,
-                         arrow_angle=arrow_angle)
+                    legacy_draw, options)
             text_dir = right if QVector3D.dotProduct(
                 arrow_dir, right) >= 0 else -right
-            _add_leader_text(
-                mesh, anchor, text_dir, up,
-                normal, text, height, extrusion, font_family, color,
-                end_pattern, line_width, line_height,
-                margin_ratio, symbol_scale, arrow_dir,
+            prepared = _prepare_leader_text(
+                anchor, text_dir, up, normal, text, height,
+                extrusion, font_family, color, end_pattern,
+                line_width, line_height, margin_ratio,
+                symbol_scale, arrow_dir,
                 _justification_value(
-                    options.get("text_justification", "middle_left")),
+                    options.get("text_justification",
+                                "middle_left")),
                 frame_line_width=frame_line_width,
                 frame_fill_color=frame_fill_color,
                 end_arrow_normal_plane=bool(options.get(
@@ -3062,7 +3548,32 @@ def _build_callout_group(
                 underline_text_box=bool(
                     options.get("underline_text_box", False)),
                 underline_height=_underline_height_value(
-                    options, frame_line_width, height))
+                    options, frame_line_width, height),
+                end_anchor=_end_anchor(options),
+                approach_origin=_leader_approach_origin(
+                    stored_points, text_offset))
+            path, draw, termination = _leader_route(
+                stored_points, anchor, prepared, options,
+                normal, up, text_offset)
+            if shape != "hidden":
+                _add_leader_segments(
+                    mesh, draw, termination, line_width, color,
+                    line_height, up, normal, options, path=draw)
+            if prepared["end_anchor"] is not None:
+                start_inward, start_side, extent = \
+                    _leader_start_axes(
+                        path, draw, options, normal, up)
+            _add_pattern(mesh, draw[0], start_inward,
+                         start_side, normal,
+                         start_pattern, height, line_width, line_height,
+                         color, margin_ratio, symbol_scale, extent,
+                         frame_line_width=frame_line_width,
+                         arrow_normal_plane=bool(options.get(
+                             "leader_start_arrow_normal_plane",
+                             False)),
+                         fill_color=frame_fill_color,
+                         arrow_angle=arrow_angle)
+            _draw_leader_text(mesh, prepared)
     else:
         _width, _bh, _center = _add_justified_text(
             mesh, text, label_center + text_offset, right, up, normal,
@@ -3123,6 +3634,8 @@ def _build_callout_group(
                 options.get(
                     "leader_end_arrow_normal_plane", True)),
             "leader_embrace_mode": _embrace_mode(options),
+            **({"leader_end_anchor": _end_anchor(options)}
+               if _end_anchor(options) is not None else {}),
             "leader_points": [_point_data(point)
                               for point in stored_points],
             "leader_text_offset": _point_data(text_offset),
@@ -3438,7 +3951,7 @@ def _build_converted_group(kind, segments, text, options):
         name = f"3D Dimension: {label}"
     elif kind == "converted_leader":
         # Stored vertices win over the original linework: they
-        # are what Move whole leader / Move vertex edited.
+        # are what Move whole leader / Start point only edited.
         stored_points = _stored_points(options.get("leader_points"))
         if len(stored_points) >= 2:
             points = stored_points
@@ -3451,7 +3964,58 @@ def _build_converted_group(kind, segments, text, options):
         all_segments = list(zip(points, points[1:])) + disconnected
         anchor = points[-1] + text_offset
         shape = _leader_shape(options.get("leader_shape"))
-        draw = _leader_draw_points(points, anchor, options, view_normal, up)
+        # Historical approach places the text box; a chosen
+        # end anchor reroutes only the termination to its
+        # point on that box. No label means no text box, so
+        # the end symbol keeps the historical line end.
+        legacy_draw = _leader_draw_points(
+            points, anchor, options, view_normal, up)
+        arrow_dir, start_inward, start_side, extent = \
+            _leader_arrow_axes(
+                points, anchor, view_normal, up,
+                start_pattern,
+                bool(options.get(
+                    "leader_start_arrow_normal_plane", False)),
+                bool(options.get(
+                    "leader_end_arrow_normal_plane", True)),
+                legacy_draw, options)
+        prepared = None
+        if label and _end_anchor(options) is not None:
+            text_dir = _right if QVector3D.dotProduct(
+                arrow_dir, _right) >= 0 else -_right
+            prepared = _prepare_leader_text(
+                anchor, text_dir, up, view_normal, label,
+                height, extrusion, font_family, color,
+                end_pattern, line_width, line_height,
+                margin_ratio, symbol_scale, arrow_dir,
+                _justification_value(
+                    options.get("text_justification",
+                                "middle_left")),
+                frame_line_width=frame_line_width,
+                frame_fill_color=frame_fill_color,
+                end_arrow_normal_plane=bool(options.get(
+                    "leader_end_arrow_normal_plane", True)),
+                arrow_angle=arrow_angle,
+                embrace_mode=_embrace_mode(options),
+                frame_fill_clearance=_fill_clearance(options),
+                end_arrow_text_distance=_end_arrow_text_distance(
+                    options),
+                underline_text_box=bool(
+                    options.get("underline_text_box", False)),
+                underline_height=_underline_height_value(
+                    options, frame_line_width, height),
+                end_anchor=_end_anchor(options),
+                approach_origin=_leader_approach_origin(
+                    points, text_offset))
+        if prepared is not None:
+            path, draw, termination = _leader_route(
+                points, anchor, prepared, options,
+                view_normal, up, text_offset)
+            start_inward, start_side, extent = \
+                _leader_start_axes(
+                    path, draw, options, view_normal, up)
+        else:
+            path, draw, termination = None, legacy_draw, anchor
         first_dir = _unit(draw[1] - draw[0])
         side = up - first_dir * QVector3D.dotProduct(up, first_dir)
         if side.length() <= 1e-8:
@@ -3459,7 +4023,33 @@ def _build_converted_group(kind, segments, text, options):
         side = _unit(side)
         normal = _unit(QVector3D.crossProduct(first_dir, side))
         if shape != "hidden":
-            if shape in {"tangential_curve", "sectionable_lines"}:
+            if prepared is not None:
+                # Straight, sectionable and tangential shapes
+                # all draw the routed path to the termination;
+                # disconnected segments keep their shape rule.
+                _add_leader_segments(
+                    mesh, draw, termination, line_width, color,
+                    line_height, side, view_normal, options,
+                    path=draw)
+                if shape == "sectionable_lines":
+                    for first, second in disconnected:
+                        for piece_first, piece_second in \
+                                _sectionable_segments(
+                                    [first, second],
+                                    options.get(
+                                        "leader_section_length", 0.30),
+                                    options.get(
+                                        "leader_section_gap", 0.15)):
+                            _add_box_beam(
+                                mesh, piece_first, piece_second,
+                                line_width, color, line_height,
+                                side, normal)
+                elif shape == "straight":
+                    for first, second in disconnected:
+                        _add_box_beam(
+                            mesh, first, second, line_width,
+                            color, line_height, side, normal)
+            elif shape in {"tangential_curve", "sectionable_lines"}:
                 _add_leader_segments(mesh, draw, anchor, line_width,
                                      color, line_height, side,
                                      view_normal, options)
@@ -3490,17 +4080,6 @@ def _build_converted_group(kind, segments, text, options):
                     _add_box_beam(mesh, points[-1], anchor,
                                   line_width, color, line_height,
                                   side, normal)
-        total = sum((b - a).length() for a, b in all_segments)
-        last_dir = _unit(points[-1] - points[-2])
-        arrow_dir, start_inward, start_side, extent = \
-            _leader_arrow_axes(
-                points, anchor, view_normal, up,
-                start_pattern,
-                bool(options.get(
-                    "leader_start_arrow_normal_plane", False)),
-                bool(options.get(
-                    "leader_end_arrow_normal_plane", True)),
-                draw, options)
         _add_pattern(mesh, draw[0], start_inward, start_side,
                      view_normal,
                      start_pattern, height, line_width, line_height,
@@ -3511,28 +4090,32 @@ def _build_converted_group(kind, segments, text, options):
                      fill_color=frame_fill_color,
                      arrow_angle=arrow_angle)
         if label:
-            text_dir = _right if QVector3D.dotProduct(
-                arrow_dir, _right) >= 0 else -_right
-            _add_leader_text(
-                mesh, anchor, text_dir, up, view_normal,
-                label, height, extrusion, font_family, color,
-                end_pattern, line_width, line_height,
-                margin_ratio, symbol_scale, arrow_dir,
-                _justification_value(
-                    options.get("text_justification", "middle_left")),
-                frame_line_width=frame_line_width,
-                frame_fill_color=frame_fill_color,
-                end_arrow_normal_plane=bool(options.get(
-                    "leader_end_arrow_normal_plane", True)),
-                arrow_angle=arrow_angle,
-                embrace_mode=_embrace_mode(options),
-                frame_fill_clearance=_fill_clearance(options),
-                end_arrow_text_distance=_end_arrow_text_distance(
-                    options),
-                underline_text_box=bool(
-                    options.get("underline_text_box", False)),
-                underline_height=_underline_height_value(
-                    options, frame_line_width, height))
+            if prepared is not None:
+                _draw_leader_text(mesh, prepared)
+            else:
+                text_dir = _right if QVector3D.dotProduct(
+                    arrow_dir, _right) >= 0 else -_right
+                _add_leader_text(
+                    mesh, anchor, text_dir, up, view_normal,
+                    label, height, extrusion, font_family, color,
+                    end_pattern, line_width, line_height,
+                    margin_ratio, symbol_scale, arrow_dir,
+                    _justification_value(
+                        options.get("text_justification",
+                                    "middle_left")),
+                    frame_line_width=frame_line_width,
+                    frame_fill_color=frame_fill_color,
+                    end_arrow_normal_plane=bool(options.get(
+                        "leader_end_arrow_normal_plane", True)),
+                    arrow_angle=arrow_angle,
+                    embrace_mode=_embrace_mode(options),
+                    frame_fill_clearance=_fill_clearance(options),
+                    end_arrow_text_distance=(
+                        _end_arrow_text_distance(options)),
+                    underline_text_box=bool(
+                        options.get("underline_text_box", False)),
+                    underline_height=_underline_height_value(
+                        options, frame_line_width, height))
         else:
             # The end symbol follows
             # the final approach (curve tangent when curved).
@@ -3626,6 +4209,9 @@ def _default_options() -> dict:
         "leader_start_arrow_normal_plane": False,
         "leader_end_arrow_normal_plane": True,
         "leader_embrace_mode": "pair",
+        # Middle left: where the leader already terminated
+        # on the usual approach from the left.
+        "leader_end_anchor": "middle_left",
         "baseline": "none",
         "text_justification": "middle_left",
         "line_width": 0.0025,
@@ -3680,6 +4266,7 @@ _STYLE_PREFERENCE_KEYS = (
     "leader_start_arrow_normal_plane",
     "leader_end_arrow_normal_plane",
     "leader_embrace_mode",
+    "leader_end_anchor",
     "baseline",
     "text_justification",
     "line_width",
@@ -3745,6 +4332,15 @@ def _style_preferences(options: dict) -> dict:
     if "leader_embrace_mode" in prefs:
         prefs["leader_embrace_mode"] = _embrace_mode_value(
             prefs["leader_embrace_mode"])
+    if "leader_end_anchor" in prefs:
+        anchor = _end_anchor_value(prefs["leader_end_anchor"])
+        if anchor is None:
+            # A style saved before the control (or damaged)
+            # carries no anchor; applying it then uses the
+            # factory Middle left, like every other field.
+            prefs.pop("leader_end_anchor", None)
+        else:
+            prefs["leader_end_anchor"] = anchor
     prefs["plane"] = _clean_plane(prefs.get("plane"),
                                   prefs.get("view"))
     prefs.pop("view", None)
@@ -4275,6 +4871,9 @@ def _rebuild_generated_group(scene, group, viewport, data=None):
             data.get("leader_end_arrow_normal_plane", True)),
         "leader_embrace_mode": _embrace_mode_value(
             data.get("leader_embrace_mode", "pair")),
+        # None (saved before the control) keeps the
+        # historical termination on rebuild.
+        "leader_end_anchor": _end_anchor(data),
         "line_width": float(data.get("line_width", 0.0025)),
         "line_height": float(data.get("line_height", 0.0025)),
         "text_margin": float(data.get("text_margin", 0.60)),
@@ -4365,6 +4964,8 @@ def _rebuild_generated_group(scene, group, viewport, data=None):
         "arrow_style": str(data.get("arrow_style", "closed")),
         "leader_text_override": data.get(
             "leader_text_override", ""),
+        "_legacy_offset_placement": data.get(
+            "_legacy_offset_placement"),
     })
     if kind == "callout":
         if len(refs) != 1 or not isinstance(data.get("text"), str):
@@ -4402,7 +5003,27 @@ def selected_leader_info(app):
             _stored_segments(data.get("segments")))
     text = _clean_multiline_text(
         data.get("leader_text_override") or data.get("text", ""))
+    end_anchor = _end_anchor(data)
+    if end_anchor is None and len(points) >= 2:
+        # Legacy leader: the panel shows the middle point of
+        # the side it already terminates on, so loading it
+        # and pressing Update stores that equivalent anchor
+        # instead of rerouting to the opposite side.
+        try:
+            right = _view_basis(
+                _view_for_plane(data.get("plane")), None)[0]
+            nominal = points[-1] + _stored_vector(
+                data.get("leader_text_offset"))
+            approach = _leader_arrow_direction(
+                points, nominal, points[-1] - points[-2])
+            end_anchor = (
+                "middle_left"
+                if QVector3D.dotProduct(approach, right) >= 0
+                else "middle_right")
+        except Exception:
+            end_anchor = "middle_left"
     return {"text": text, "vertex_count": len(points),
+            "leader_end_anchor": end_anchor or "middle_left",
             "kind": data.get("kind"),
             "text_justification": _justification_value(
                 data.get("text_justification", "middle_left")),
@@ -4468,12 +5089,15 @@ def edit_callout_text(app) -> None:
 
 def move_selected_leader(app, target="whole", vertex_index=1,
                          delta=(0.0, 0.0, 0.0)) -> None:
-    """Move the selected leader, one vertex, or only its text.
+    """Move the selected leader, its start point, or its text.
 
     The move edits the vertices/text offset stored on the
     leader itself and rebuilds it, so it survives Update,
-    saving and reopening. Vertex numbers run from the start
-    of the line (at the object) to the end (at the text).
+    saving and reopening. Start point only moves the first
+    vertex, the origin at the object end; the old target
+    value "vertex" is still accepted and means the same, so
+    anything saved or scripted with it keeps working, and
+    vertex_index is kept only for that compatibility.
     Rebuilding reorients both arrows from the current
     geometry: the start arrow follows the segment leaving
     the moved origin, and the end arrow turns toward the
@@ -4498,6 +5122,10 @@ def move_selected_leader(app, target="whole", vertex_index=1,
                 "The selected leader has no stored vertices. "
                 "Create it with Show lines on, then move it.")
         target = str(target or "whole").strip().lower()
+        if target in ("vertex", "one_vertex", "start",
+                      "start_point_only"):
+            # Legacy name of Start point only.
+            target = "start_point"
         if target == "whole":
             points = [point + move for point in points]
             for key in ("disconnected_segments", "segments"):
@@ -4507,15 +5135,9 @@ def move_selected_leader(app, target="whole", vertex_index=1,
                         [_point_data(a + move), _point_data(b + move)]
                         for a, b in segments]
             what = "whole leader line, symbols and text"
-        elif target == "vertex":
-            index = int(vertex_index)
-            if not 1 <= index <= len(points):
-                raise ValueError(
-                    f"This leader has {len(points)} vertices, "
-                    f"numbered 1 to {len(points)} from the object "
-                    "to the text.")
-            points[index - 1] = points[index - 1] + move
-            what = f"leader vertex {index} of {len(points)}"
+        elif target == "start_point":
+            points[0] = points[0] + move
+            what = "leader start point only"
         elif target == "text":
             text = _clean_multiline_text(
                 data.get("leader_text_override")
@@ -4633,7 +5255,8 @@ def _dimension_text_anchor(scene, group, data):
         dim_offset = float(data.get("offset", height * 1.5))
         midpoint = (a + b) * 0.5 + side * dim_offset
         if (_baseline_value(data.get("baseline", "none")) != "none"
-                and data.get("show_lines", True)):
+                and data.get("show_lines", True)
+                and not data.get("dimension_text_only", False)):
             reading = direction if QVector3D.dotProduct(
                 direction, right) >= 0 else -direction
             glyph_up = _unit(QVector3D.crossProduct(
@@ -4913,6 +5536,352 @@ def activate_drag_text(app) -> None:
         QMessageBox.critical(None, "Drag Leader Text", str(exc))
 
 
+def _leader_stored_points(data):
+    """Stored leader vertices, or the converted chain ends.
+
+    Converted leaders saved before vertices were stored keep
+    their path in segments, exactly as Drag text reads them.
+    Other old groups have no stored origin to hit: selecting
+    the leader and pressing Update once stores its vertices.
+    """
+    points = _stored_points(data.get("leader_points"))
+    if len(points) < 2 and data.get("kind") == "converted_leader":
+        points, _rest = _ordered_chain(
+            _stored_segments(data.get("segments")))
+    return points
+
+
+def _project_on_segment(point, first, second):
+    """Closest point on a segment, clamped to its ends."""
+    axis = second - first
+    length_sq = QVector3D.dotProduct(axis, axis)
+    if length_sq <= 1e-18:
+        return QVector3D(first)
+    ratio = QVector3D.dotProduct(point - first, axis) / length_sq
+    ratio = min(1.0, max(0.0, ratio))
+    return first + axis * ratio
+
+
+def _project_on_plane(point, plane_point, normal):
+    """Closest point on a plane through plane_point."""
+    normal = _unit(normal)
+    return point - normal * QVector3D.dotProduct(
+        point - plane_point, normal)
+
+
+def _start_point_constraint(scene, group, data, origin):
+    """Reference geometry the start point slides along.
+
+    The stored sources say what the leader points at. An edge
+    source gives its segment, so the origin slides along that
+    edge and stops at its ends. A face or solid source gives
+    the plane of the face nearest the current origin, so the
+    origin slides in that face plane (the plane itself, not
+    clamped to the face outline). A converted leader has no
+    source object, and a source that no longer resolves falls
+    back the same way: the annotation plane through the
+    origin, so the point still slides flat with the drawing
+    instead of leaving its plane. Returns (kind, first,
+    second): a segment end pair, or a plane point and normal.
+    """
+    refs = data.get("sources")
+    segments = []
+    planes = []
+    if isinstance(refs, list):
+        live_sources = _LIVE_LINKS.get(group.uid, [])
+        for index, reference in enumerate(refs):
+            if not isinstance(reference, dict):
+                continue
+            try:
+                source = _resolve_reference(
+                    scene, reference,
+                    live_sources[index]
+                    if index < len(live_sources) else None)
+            except Exception:
+                continue
+            kind = reference.get("kind")
+            try:
+                if kind == "edge":
+                    segments.append((
+                        _point(source["matrix"], source["item"].a),
+                        _point(source["matrix"], source["item"].b)))
+                elif kind == "face":
+                    geometry = _world_face_geometry(
+                        source["item"], source["matrix"])
+                    if geometry is not None:
+                        _area, center, normal = geometry
+                        planes.append((center, normal))
+                elif kind == "solid":
+                    _points, faces = _group_world_geometry(source)
+                    for face in faces:
+                        planes.append(
+                            (face["center"], face["normal"]))
+            except Exception:
+                continue
+    if segments:
+        first, second = min(
+            segments,
+            key=lambda segment: (
+                origin - _project_on_segment(
+                    origin, segment[0], segment[1])).length())
+        return "segment", first, second
+    if planes:
+        center, normal = min(
+            planes,
+            key=lambda plane: (
+                abs(QVector3D.dotProduct(
+                    origin - plane[0], _unit(plane[1]))),
+                (origin - plane[0]).length()))
+        return "face_plane", center, _unit(normal)
+    _right, _up, normal = _view_basis(
+        _view_for_plane(data.get("plane")), None)
+    return "annotation_plane", QVector3D(origin), normal
+
+
+def _constrain_start_point(constraint, target):
+    """Slide a drag target onto the reference geometry."""
+    kind, first, second = constraint
+    if kind == "segment":
+        return _project_on_segment(target, first, second)
+    return _project_on_plane(target, first, second)
+
+
+def _dragged_start_origin(scene, group, data, origin, delta):
+    """New origin for a drag delta, constrained to the object.
+
+    The delta is the cursor travel, as in Drag text, so the
+    point does not jump to the cursor when the click lands
+    beside the arrow tip; the travel is then projected onto
+    the reference edge, face plane or annotation plane.
+    Returns (new origin, constraint kind).
+    """
+    constraint = _start_point_constraint(scene, group, data, origin)
+    return _constrain_start_point(constraint, origin + delta), constraint[0]
+
+
+def _start_point_hit(scene, viewport, x, y):
+    """Nearest leader start point whose symbol contains (x, y).
+
+    Only leader, callout, measurement-leader and converted
+    leader origins are candidates: an edge dimension start
+    arrow sits on a measured end, and dragging it would
+    change the measurement, so dimensions are excluded. With
+    Show lines off no start symbol is drawn, so there is
+    nothing to grab. The grab radius follows the symbol size
+    (text height times symbol scale, projected to pixels),
+    with a minimum so a tiny symbol stays clickable; the
+    nearest origin wins when symbols overlap.
+    """
+    candidates = []
+    for group, _parent, _index, _path in _group_locations(scene):
+        data = (getattr(group, "ext", None) or {}).get(KEY)
+        if not _is_leader_data(data):
+            continue
+        if not data.get("show_lines", True) \
+                or data.get("dimension_text_only", False):
+            continue
+        points = _leader_stored_points(data)
+        if len(points) < 2:
+            continue
+        origin = points[0]
+        pixel = _world_to_pixel(viewport, origin)
+        if pixel is None:
+            continue
+        try:
+            height = float(data.get("height", 0.10))
+            scale = float(data.get("symbol_scale", 1.0))
+            right = _view_basis(
+                _view_for_plane(data.get("plane")), None)[0]
+        except Exception:
+            continue
+        symbol_pixel = _world_to_pixel(
+            viewport, origin + right * (height * scale))
+        symbol_px = (
+            math.hypot(symbol_pixel[0] - pixel[0],
+                       symbol_pixel[1] - pixel[1])
+            if symbol_pixel is not None else 0.0)
+        # Three times the former grab radius (half the arrow
+        # length, 2.5 text heights, plus a margin, clamped to
+        # 14..72 px), so the start point is easy to select:
+        # exactly 3 * min(72, max(14, symbol_px * 1.25 + 6)),
+        # i.e. clamped to 42..216 px.
+        radius = min(216.0, max(42.0, symbol_px * 3.75 + 18.0))
+        distance = math.hypot(x - pixel[0], y - pixel[1])
+        if distance <= radius:
+            candidates.append((distance, group))
+    if not candidates:
+        return None
+    return min(candidates, key=lambda item: item[0])[1]
+
+
+def _drag_start_point(scene, viewport, group, new_origin):
+    """Store a dragged start point on the leader itself.
+
+    Only the first stored vertex changes: text, text offset,
+    end anchor and the end arrow stay as they were, and the
+    start arrow reorients along the new first segment on
+    rebuild, tip on the new origin and base on that segment.
+    The position survives Update, saving and reopening.
+    """
+    materialized = _rebuild_generated_group(scene, group, viewport)
+    data = copy.deepcopy((materialized.ext or {})[KEY])
+    points = _stored_points(data.get("leader_points"))
+    if len(points) < 2:
+        raise ValueError(
+            "The selected leader has no stored vertices. "
+            "Select it and Update once so its vertices are "
+            "stored, then drag its start point.")
+    if (new_origin - points[1]).length() <= 1e-7:
+        raise ValueError(
+            "The start point would land on the next leader "
+            "vertex. Drag it to a different point on the "
+            "reference object.")
+    points[0] = QVector3D(new_origin)
+    data["leader_points"] = [_point_data(point) for point in points]
+    updated = _rebuild_generated_group(scene, group, viewport, data)
+    _replace_generated_group(scene, viewport, group, updated)
+    return updated
+
+
+class _DragStartPointTool(Tool):
+    """Drag a leader start point along its reference object."""
+
+    name = "Drag Start Point"
+    shortcut = None
+    description = (
+        "Drag the start arrow of a leader, callout or "
+        "measurement leader along the reference object.")
+    uses_snap = False
+    allow_inferences = False
+
+    def __init__(self, app):
+        self.app = app
+        self._target = None
+        self._origin = None
+        self._start_world = None
+        self._last_world = None
+        self._start_screen = None
+        self._last_screen = None
+
+    def on_activate(self, viewport) -> None:
+        self._forget()
+
+    def on_deactivate(self, viewport) -> None:
+        self._forget()
+
+    def on_click(self, ctx) -> None:
+        viewport = ctx.viewport
+        scene = _viewport_scene(viewport)
+        self._target = _start_point_hit(
+            scene, viewport, ctx.screen.x(), ctx.screen.y())
+        if self._target is None:
+            self._forget()
+            viewport.flash_status(
+                "Click on the start arrow of a leader, callout "
+                "or measurement leader to drag it along the "
+                "reference object. If nothing is found, select "
+                "the leader and Update once so its vertices "
+                "are stored.", 4000)
+            return
+        data = (getattr(self._target, "ext", None) or {}).get(KEY)
+        points = _leader_stored_points(data or {})
+        self._origin = points[0] if len(points) >= 2 else None
+        if self._origin is None:
+            self._forget()
+            viewport.flash_status(
+                "Select the leader and Update once so its "
+                "vertices are stored, then drag its start "
+                "point.", 4000)
+            return
+        self._start_world = QVector3D(ctx.world)
+        self._last_world = QVector3D(ctx.world)
+        self._start_screen = (ctx.screen.x(), ctx.screen.y())
+        self._last_screen = self._start_screen
+        viewport.flash_status(
+            "Drag to slide the start point along the "
+            "reference object.", 3000)
+
+    def on_hover(self, ctx) -> None:
+        if self._target is None:
+            return
+        self._last_world = QVector3D(ctx.world)
+        self._last_screen = (ctx.screen.x(), ctx.screen.y())
+
+    def on_release(self, viewport) -> None:
+        target = self._target
+        origin = self._origin
+        start, last = self._start_world, self._last_world
+        start_screen, last_screen = (
+            self._start_screen, self._last_screen)
+        self._forget()
+        if (target is None or origin is None or start is None
+                or last is None or start_screen is None
+                or last_screen is None
+                or math.hypot(last_screen[0] - start_screen[0],
+                              last_screen[1] - start_screen[1]) < 2.0):
+            return
+        delta = last - start
+        if delta.length() <= 1e-8:
+            return
+        try:
+            scene = _viewport_scene(viewport)
+            data = (getattr(target, "ext", None) or {}).get(KEY) or {}
+            points = _leader_stored_points(data)
+            new_origin, constraint_kind = _dragged_start_origin(
+                scene, target, data, origin, delta)
+            if (new_origin - origin).length() <= 1e-9:
+                viewport.flash_status(
+                    "The start point is already at the end of "
+                    "the reference edge in that direction.",
+                    4000)
+                return
+            if (len(points) >= 2
+                    and (new_origin - points[1]).length() <= 1e-7):
+                viewport.flash_status(
+                    "The start point would land on the next "
+                    "leader vertex; it was not moved.", 4000)
+                return
+            _drag_start_point(scene, viewport, target, new_origin)
+            where = {
+                "segment": "along the reference edge",
+                "face_plane": "in the reference face plane",
+            }.get(constraint_kind, "in the annotation plane")
+            viewport.flash_status(
+                f"Start point moved {where}. The position is "
+                "stored on the group and survives Update.",
+                4000)
+        except Exception as exc:
+            log.exception("Could not drag start point")
+            QMessageBox.critical(None, "Drag Start Point", str(exc))
+
+    def on_cancel(self, viewport) -> None:
+        self._forget()
+        viewport.update()
+
+    def _forget(self) -> None:
+        self._target = None
+        self._origin = None
+        self._start_world = None
+        self._last_world = None
+        self._start_screen = None
+        self._last_screen = None
+
+
+def activate_drag_start_point(app) -> None:
+    """Arm the Drag start point tool from the panel or menu."""
+    viewport = _active_viewport(app)
+    try:
+        viewport.set_active_tool(_DragStartPointTool(app))
+        viewport.setFocus()
+        viewport.flash_status(
+            "Drag the start arrow of a leader, callout or "
+            "measurement leader along the reference object.",
+            4000)
+    except Exception as exc:
+        log.exception("Could not activate Drag start point")
+        QMessageBox.critical(None, "Drag Start Point", str(exc))
+
+
 def _apply_panel_settings(data, options):
     """Overlay every panel setting on stored group data.
 
@@ -4926,11 +5895,35 @@ def _apply_panel_settings(data, options):
     """
     if not options:
         return data
+    if data.get("kind") == "callout":
+        # Remember the placement values the stored callout end
+        # was generated with, before the panel values replace
+        # them, so an untouched legacy end can be recognized
+        # and re-placed inside the reference plane. This is a
+        # transient rebuild value and is never stored again.
+        data["_legacy_offset_placement"] = {
+            "offset": float(data.get(
+                "offset", float(data.get("height", 0.10)) * 1.5)),
+            "height": float(data.get("height", 0.10)),
+            "extrusion": float(data.get("extrusion", 0.01)),
+        }
     for key in _STYLE_PREFERENCE_KEYS:
         if key in options:
             data[key] = copy.deepcopy(options[key])
     if "layer" in options:
         data["layer"] = options["layer"]
+    if "show_lines" in options:
+        # The panel Show lines value just applied governs the
+        # dimension lines alone. A group saved while the
+        # removed dimension-text-only option was on still
+        # carries that old key, and the rebuild translation
+        # would override the panel value and keep the lines
+        # hidden until a second Update; drop the old keys so
+        # turning Show lines back on works in one Update.
+        # Groups rebuilt without panel settings keep the
+        # translation and stay text only.
+        data.pop("dimension_text_only", None)
+        data.pop("dimension_terminator", None)
     return data
 
 
@@ -5191,6 +6184,27 @@ class Dimensions3DPanel(QWidget):
             "Start only draws only the opening symbol before "
             "the text. Saved in the leader and in the file "
             "Style.")
+        self.leader_end_anchor = QComboBox(self)
+        for label, value in END_ANCHORS:
+            self.leader_end_anchor.addItem(label, value)
+        self.leader_end_anchor.setCurrentIndex(
+            self.leader_end_anchor.findData("middle_left"))
+        self.leader_end_anchor.setToolTip(
+            "Where the leader end terminates on the text "
+            "box, for every end pattern: top, middle or "
+            "bottom by left, center or right, with no centre "
+            "point. The box is the frame or embrace extremes "
+            "for those patterns and the measured text block "
+            "otherwise; a drawn underline extends the bottom "
+            "side, so bottom anchors terminate on it. Frame, "
+            "embrace and None terminate on the point itself; "
+            "an end arrow tip (or dot edge) stops the End "
+            "arrow distance short of it. Middle left is the "
+            "historical termination on an approach from the "
+            "left, and a dot there keeps its first-line "
+            "criterion. The text box and its justification "
+            "do not move. Saved in the leader and in the "
+            "file Style; Update and Convert apply it.")
         # No Leader line style: straight by default, with an
         # explicit conversion to sectionable lines, a
         # tangential curve or a hidden leader showing only the arrows and text.
@@ -5288,7 +6302,7 @@ class Dimensions3DPanel(QWidget):
         leader_columns.addLayout(leader_right, 1)
         leader_layout.addLayout(leader_columns)
         self.leader_start_arrow_normal_plane = QCheckBox(
-            "Start arrow normal to reference plane", self)
+            "Start arrow normal to plane", self)
         self.leader_start_arrow_normal_plane.setToolTip(
             "Start (origin) arrow only. On: the arrow lies "
             "flat in the reference plane, depth along the "
@@ -5297,7 +6311,7 @@ class Dimensions3DPanel(QWidget):
             "leader segment in space, base on that segment, "
             "even when the segment leaves the plane.")
         self.leader_end_arrow_normal_plane = QCheckBox(
-            "End arrow normal to reference plane", self)
+            "End arrow normal to plane", self)
         self.leader_end_arrow_normal_plane.setChecked(True)
         self.leader_end_arrow_normal_plane.setToolTip(
             "End (text) arrow only. On (the historical "
@@ -5305,11 +6319,17 @@ class Dimensions3DPanel(QWidget):
             "plane, depth along the plane normal. Off: it "
             "follows the actual approach to the text in "
             "space, even when that approach leaves the plane.")
+        # Three columns, no empty space: the two arrow-normal
+        # options and the end anchor on the text box.
         normal_row = compact(QHBoxLayout(), 8)
         normal_row.addWidget(
             self.leader_start_arrow_normal_plane, 1)
         normal_row.addWidget(
             self.leader_end_arrow_normal_plane, 1)
+        anchor_form = make_form()
+        add_row(anchor_form,
+                "End anchor:", self.leader_end_anchor)
+        normal_row.addLayout(anchor_form, 1)
         leader_layout.addLayout(normal_row)
         self.end_arrow_text_distance = QDoubleSpinBox(self)
         self.end_arrow_text_distance.setDecimals(4)
@@ -5318,13 +6338,15 @@ class Dimensions3DPanel(QWidget):
         self.end_arrow_text_distance.setValue(0.06)
         self.end_arrow_text_distance.setToolTip(
             "Exact distance from the end arrow tip (or the "
-            "nearest dot edge) to the leader text box, "
-            "measured along the approach to the text. Zero "
-            "touches the box. The default 0.06 is the "
-            "historical margin gap at text height 0.10. "
-            "Frame and embrace end patterns contain the "
-            "text, so they do not use this distance. Saved "
-            "in the leader and in the file Style.")
+            "nearest dot edge) to the End anchor point on "
+            "the leader text box, measured along the final "
+            "approach to that point. Zero touches the "
+            "point. The default 0.06 is the historical "
+            "margin gap at text height 0.10. Frame, embrace "
+            "and None end patterns terminate on the anchor "
+            "point itself, so they do not use this "
+            "distance. Saved in the leader and in the file "
+            "Style.")
         self.underline_text_box = QCheckBox(
             "Underline text box", self)
         self.underline_text_box.setChecked(False)
@@ -5349,7 +6371,7 @@ class Dimensions3DPanel(QWidget):
         distance_row = compact(QHBoxLayout(), 8)
         distance_form = make_form()
         add_row(distance_form,
-                "End arrow distance from text:",
+                "End arrow distance:",
                 self.end_arrow_text_distance)
         underline_form = make_form()
         add_row(underline_form,
@@ -5379,33 +6401,34 @@ class Dimensions3DPanel(QWidget):
         leader_text_row.addWidget(self.leader_text)
         leader_layout.addLayout(leader_text_row)
         # Move an existing leader: the whole line with symbols
-        # and text, one numbered vertex, or only the text. The
+        # and text, the start point only, or only the text. The
         # move is stored on the leader itself, so it survives
-        # Update, saving and reopening. Vertices are numbered
-        # from the object end to the text end.
+        # Update, saving and reopening.
         move_columns = compact(QHBoxLayout(), 8)
         move_left = make_form()
         self.move_target = QComboBox(self)
         for label, value in (
                 ("Text only", "text"),
                 ("Whole leader", "whole"),
-                ("One vertex", "vertex")):
+                ("Start point only", "start_point")):
             self.move_target.addItem(label, value)
         self.move_target.setToolTip(
             "Whole leader moves line, symbols and text together. "
-            "One vertex moves only that numbered vertex; moving "
-            "vertex 1, the origin, reorients the start arrow "
-            "along the new first segment. Text only moves the "
+            "Start point only moves only the first vertex, the "
+            "origin at the object end, and reorients the start "
+            "arrow along the new first segment. Text only moves the "
             "text block, leaving the line, and the end arrow "
             "turns to the new approach to the text.")
         add_row(move_left, "Move selected:", self.move_target)
+        # Kept, disabled, at 1: Start point only always moves
+        # vertex 1, so no vertex number is chosen any more.
         self.move_vertex = QSpinBox(self)
-        self.move_vertex.setRange(1, 999)
+        self.move_vertex.setRange(1, 1)
         self.move_vertex.setValue(1)
+        self.move_vertex.setEnabled(False)
         self.move_vertex.setToolTip(
-            "Vertex number from the object end (1) to the text "
-            "end. Load selected leader shows how many vertices "
-            "the selected leader has.")
+            "Start point only always moves vertex 1, the origin "
+            "at the object end, so no vertex number is needed.")
         add_row(move_left, "Vertex number:", self.move_vertex)
         move_middle = make_form()
         move_right = make_form()
@@ -5461,11 +6484,33 @@ class Dimensions3DPanel(QWidget):
             "saving and reopening.")
         self.drag_text_button.clicked.connect(
             lambda _checked=False: activate_drag_text(self._app))
+        self.drag_start_point_button = QPushButton(
+            "Drag start point", self)
+        self.drag_start_point_button.setToolTip(
+            "Drag the start arrow of a leader, callout or "
+            "measurement leader directly in the viewport. "
+            "The point slides along the reference object: "
+            "along a reference edge, stopping at its ends, "
+            "in the plane of a reference face, or in the "
+            "annotation plane for a converted leader. Text "
+            "and end arrow stay; the new origin is stored "
+            "on the leader itself and survives Update, "
+            "saving and reopening. Edge dimension arrows "
+            "are measured ends and are not dragged.")
+        self.drag_start_point_button.clicked.connect(
+            lambda _checked=False:
+            activate_drag_start_point(self._app))
+        # Two balanced rows keep every label readable in the
+        # three-column panel instead of four squeezed buttons.
         move_buttons.addWidget(self.load_leader_button, 1)
         move_buttons.addWidget(self.drag_text_button, 1)
-        move_buttons.addWidget(
-            self.convert_leader_shape_button, 1)
         leader_layout.addLayout(move_buttons)
+        move_buttons_second = compact(QHBoxLayout(), 4)
+        move_buttons_second.addWidget(
+            self.drag_start_point_button, 1)
+        move_buttons_second.addWidget(
+            self.convert_leader_shape_button, 1)
+        leader_layout.addLayout(move_buttons_second)
         layout.addWidget(leader_group)
 
         def spin(value, step=0.001, maximum=10.0):
@@ -5492,7 +6537,9 @@ class Dimensions3DPanel(QWidget):
         self.offset.setRange(-10.0, 10.0)
         self.offset.setToolTip(
             "Positive places the dimension outside the object; "
-            "negative places it inside.")
+            "negative places it inside. The offset moves inside "
+            "the reference plane, without a separate height out "
+            "of that plane.")
         self.text_margin = QDoubleSpinBox(self)
         self.text_margin.setDecimals(2)
         self.text_margin.setRange(0.0, 2.0)
@@ -5680,7 +6727,7 @@ class Dimensions3DPanel(QWidget):
             "Leader text may have several lines (Enter). To "
             "move a leader, use Drag text in the viewport, or "
             "select it, choose Text only, "
-            "Whole leader or One vertex, enter X/Y/Z and Apply "
+            "Whole leader or Start point only, enter X/Y/Z and "
             "move; moving the text turns the end arrow to it "
             "and moving the origin reorients the start arrow. "
             "The move is stored on the leader and "
@@ -5739,6 +6786,10 @@ class Dimensions3DPanel(QWidget):
             info.get("leader_embrace_mode", "pair"))
         if index >= 0:
             self.leader_embrace_mode.setCurrentIndex(index)
+        index = self.leader_end_anchor.findData(
+            info.get("leader_end_anchor", "middle_left"))
+        if index >= 0:
+            self.leader_end_anchor.setCurrentIndex(index)
         if info.get("end_arrow_text_distance") is not None:
             self.end_arrow_text_distance.setValue(
                 float(info["end_arrow_text_distance"]))
@@ -5749,12 +6800,14 @@ class Dimensions3DPanel(QWidget):
                 float(info["underline_height"]))
         count = int(info["vertex_count"])
         if count >= 2:
-            self.move_vertex.setRange(1, count)
+            self.move_vertex.setRange(1, 1)
+            self.move_vertex.setValue(1)
             self._set_style_status(
                 f"Selected leader loaded: {count} vertices, "
                 "numbered 1 at the object to "
                 f"{count} at the text. Choose Text only, Whole "
-                "leader or One vertex, enter X/Y/Z and Apply move.")
+                "leader or Start point only, enter X/Y/Z and "
+                "Apply move.")
         else:
             self._set_style_status(
                 "Selected leader text loaded. Its vertices are "
@@ -6040,6 +7093,7 @@ class Dimensions3DPanel(QWidget):
         set_combo(self.leader_start_pattern, "leader_start_pattern")
         set_combo(self.leader_end_pattern, "leader_end_pattern")
         set_combo(self.leader_embrace_mode, "leader_embrace_mode")
+        set_combo(self.leader_end_anchor, "leader_end_anchor")
         if "leader_start_arrow_normal_plane" in prefs:
             self.leader_start_arrow_normal_plane.setChecked(
                 bool(prefs["leader_start_arrow_normal_plane"]))
@@ -6412,6 +7466,8 @@ class Dimensions3DPanel(QWidget):
                 self.leader_end_arrow_normal_plane.isChecked(),
             "leader_embrace_mode":
                 self.leader_embrace_mode.currentData(),
+            "leader_end_anchor":
+                self.leader_end_anchor.currentData(),
             "baseline": self.baseline.currentData(),
             "text_justification":
                 self.text_justification.currentData(),
@@ -6535,6 +7591,11 @@ def setup(app) -> None:
              lambda: activate_drag_text(app),
              "Drag a generated leader, callout or dimension text in the "
              "viewport; the position is stored on the leader."),
+            ("Drag Leader / Callout Start Point",
+             lambda: activate_drag_start_point(app),
+             "Drag the start arrow of a generated leader, callout or "
+             "measurement leader along the reference object; the "
+             "position is stored on the leader."),
             ("Edit Selected Leader / Callout Text...",
              lambda: edit_leader_text(app),
              "Change the text, several lines allowed, of the "
