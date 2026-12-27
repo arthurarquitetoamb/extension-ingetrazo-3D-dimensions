@@ -2414,7 +2414,12 @@ def _add_edge_dimension(mesh: Mesh, a: QVector3D, b: QVector3D,
             offset_direction = _unit(radial)
     dim_a = projected_a + offset_direction * offset
     dim_b = projected_b + offset_direction * offset
-    if show_lines:
+    # Show lines governs the whole dimension drawing: off
+    # leaves only the text (and its underline, when enabled),
+    # with no dimension line, no extension lines and no
+    # arrows.
+    draw_lines = show_lines
+    if draw_lines:
         _add_box_beam(mesh, a, dim_a, line_width, color,
                       line_height, text_up, normal)
         _add_box_beam(mesh, b, dim_b, line_width, color,
@@ -2447,7 +2452,8 @@ def _add_edge_dimension(mesh: Mesh, a: QVector3D, b: QVector3D,
     # point, keeping that point on the dimension midpoint.
     # Dragged dimension text: the stored displacement shifts
     # only the label (and its underline); the dimension line,
-    # arrows and extension lines stay on the measured edge.
+    # arrows (when shown) and extension lines stay on the
+    # measured edge.
     # The interrupted baseline gap follows the shifted label.
     if text_offset is not None:
         text_center = text_center + text_offset
@@ -2456,12 +2462,13 @@ def _add_edge_dimension(mesh: Mesh, a: QVector3D, b: QVector3D,
         text_mesh, label, text_center, reading, glyph_up, normal,
         height, extrusion, font_family, color, justification)
     span = (dim_b - dim_a).length()
-    if show_lines:
+    if draw_lines:
         _add_baseline_beams(
             mesh, dim_a, dim_b, direction, text_up, normal, baseline,
             label_width, height, line_width, line_height, color,
             gap_center=midpoint + direction * QVector3D.dotProduct(
                 text_center - midpoint, direction))
+        # Arrows only ever accompany the drawn lines.
         _add_pattern(mesh, dim_a, direction, text_up, normal,
                      start_pattern, height, line_width,
                      line_height or line_width, color,
@@ -2589,9 +2596,10 @@ def _line_options(options, height, leader: bool = True):
 
     Pattern settings belong specifically to the leader line:
     only a leader/callout line reads the panel Leader start/end
-    pattern. A dimension line is not a leader line, so it always
-    keeps closed arrows at both ends and never consumes the
-    leader pattern settings.
+    pattern. A dimension line is not a leader line, so it keeps
+    closed arrows at both ends and never consumes the leader
+    pattern settings. Show lines alone decides whether the
+    dimension lines and arrows are drawn at all.
     """
     if leader:
         legacy = _pattern_value(options.get("arrow_style", "closed_arrow"),
@@ -2932,7 +2940,6 @@ def _build_measurement_group(kind: str, references: list[dict],
         if text_override:
             group.ext[KEY]["leader_text_override"] = text_override
     else:
-        group.ext[KEY]["dimension_terminator"] = "closed_arrow"
         group.ext[KEY]["dimension_text_offset"] = _point_data(
             dimension_text_offset)
         if dimension_text_anchor is not None:
@@ -3328,6 +3335,7 @@ def _build_converted_group(kind, segments, text, options):
     mesh = Mesh()
 
     baseline = _baseline_value(options.get("baseline", "none"))
+    show_lines = bool(options.get("show_lines", True))
     if kind == "converted_dimension":
         main_index = max(
             range(len(segments)),
@@ -3352,7 +3360,7 @@ def _build_converted_group(kind, segments, text, options):
             direction, _right) >= 0 else -direction
         glyph_up = _unit(QVector3D.crossProduct(view_normal, reading))
         midpoint = (a + b) * 0.5
-        if baseline == "none":
+        if baseline == "none" or not show_lines:
             # Historical drawing: every original segment solid,
             # text floating above the main line, no baseline
             # under it.
@@ -3381,30 +3389,41 @@ def _build_converted_group(kind, segments, text, options):
             view_normal, height, extrusion, font_family, color,
             _justification_value(
                 options.get("text_justification", "middle_left")))
-        for index, (first, second) in enumerate(segments):
-            if index == main_index and baseline == "interrupted":
-                _add_baseline_beams(
-                    mesh, a, b, direction, side, normal, baseline,
-                    label_width, height, line_width, line_height, color,
-                    gap_center=midpoint + direction
-                    * QVector3D.dotProduct(
-                        text_center - midpoint, direction))
-            else:
-                # Complete keeps the main segment as one beam
-                # passing under the text projection; extension
-                # segments are always drawn whole.
-                _add_box_beam(mesh, first, second, line_width, color,
-                              line_height, side, normal)
-        _add_pattern(mesh, a, direction, side, view_normal, start_pattern,
-                     height, line_width, line_height, color,
-                     margin_ratio, symbol_scale, (b - a).length() * 0.45,
-                     frame_line_width=frame_line_width,
-                     arrow_angle=arrow_angle)
-        _add_pattern(mesh, b, -direction, side, view_normal, end_pattern,
-                     height, line_width, line_height, color,
-                     margin_ratio, symbol_scale, (b - a).length() * 0.45,
-                     frame_line_width=frame_line_width,
-                     arrow_angle=arrow_angle)
+        # Show lines governs the whole converted dimension:
+        # off leaves only the text (and its underline, when
+        # enabled), with no segment, baseline or extension
+        # beam and no arrows. Old converted groups store no
+        # setting and keep lines and arrows.
+        if show_lines:
+            for index, (first, second) in enumerate(segments):
+                if index == main_index and baseline == "interrupted":
+                    _add_baseline_beams(
+                        mesh, a, b, direction, side, normal, baseline,
+                        label_width, height, line_width, line_height,
+                        color,
+                        gap_center=midpoint + direction
+                        * QVector3D.dotProduct(
+                            text_center - midpoint, direction))
+                else:
+                    # Complete keeps the main segment as one beam
+                    # passing under the text projection; extension
+                    # segments are always drawn whole.
+                    _add_box_beam(mesh, first, second, line_width,
+                                  color, line_height, side, normal)
+            _add_pattern(
+                mesh, a, direction, side, view_normal,
+                start_pattern, height, line_width, line_height,
+                color, margin_ratio, symbol_scale,
+                (b - a).length() * 0.45,
+                frame_line_width=frame_line_width,
+                arrow_angle=arrow_angle)
+            _add_pattern(
+                mesh, b, -direction, side, view_normal,
+                end_pattern, height, line_width, line_height,
+                color, margin_ratio, symbol_scale,
+                (b - a).length() * 0.45,
+                frame_line_width=frame_line_width,
+                arrow_angle=arrow_angle)
         if options.get("underline_text_box"):
             _add_text_box_underline(
                 mesh, text_center, reading, glyph_up, view_normal,
@@ -3591,7 +3610,7 @@ def _build_converted_group(kind, segments, text, options):
         group.ext[KEY]["leader_text_offset"] = _point_data(text_offset)
         _store_leader_fields(group.ext[KEY], options, frame_line_width)
     else:
-        group.ext[KEY]["dimension_terminator"] = "closed_arrow"
+        group.ext[KEY]["show_lines"] = show_lines
         group.ext[KEY]["dimension_text_offset"] = _point_data(
             dimension_text_offset)
         group.ext[KEY]["dimension_text_anchor"] = _point_data(
@@ -3641,7 +3660,6 @@ def _default_options() -> dict:
         "color_mode": "custom",
         "color": list(COLOR),
         "show_lines": True,
-        "total": False,
         "unit_display": "system",
         "decimals": 2,
         "arrow_style": "closed",
@@ -3690,7 +3708,6 @@ _STYLE_PREFERENCE_KEYS = (
     "color_mode",
     "color",
     "show_lines",
-    "total",
     "unit_display",
     "decimals",
 )
@@ -3714,6 +3731,13 @@ def _style_preferences(options: dict) -> dict:
         else:
             value = str(value)
         prefs[key] = value
+    # A style saved while the removed dimension-text-only
+    # option existed meant no dimension lines or arrows;
+    # Show lines now governs that alone, so translate it
+    # instead of resurrecting the lines. The old key itself
+    # is never written back.
+    if options.get("dimension_text_only"):
+        prefs["show_lines"] = False
     # The plane is the style choice; a legacy saved view only
     # seeds it and is then dropped, so the two never disagree.
     if "leader_shape" in prefs:
@@ -4144,7 +4168,6 @@ def create_measurements(app, options: dict | None = None) -> None:
         options["view_basis"] = _view_basis(
             str(options["view"]), getattr(viewport, "camera", None)
         )
-        refs = [source["reference"] for source in sources]
         resolved = [
             _resolve_reference(scene, source["reference"], source["live"])
             for source in sources
@@ -4155,10 +4178,6 @@ def create_measurements(app, options: dict | None = None) -> None:
             )
             for source in resolved
         ]
-        if options.get("total") and len(sources) > 1:
-            groups.append(_build_measurement_group(
-                kind, refs, resolved, True, options
-            ))
         _execute(viewport, _ReplaceGroupsCommand(scene, [], groups))
     except Exception as exc:
         log.exception("Could not create 3D measurements")
@@ -4288,6 +4307,13 @@ def _rebuild_generated_group(scene, group, viewport, data=None):
         "leader_curve_segments": int(
             data.get("leader_curve_segments", 24)),
         "baseline": _baseline_value(data.get("baseline", "none")),
+        # A group saved while the removed dimension-text-only
+        # option was on meant no dimension lines or arrows;
+        # Show lines now governs that alone, so rebuild it
+        # with lines off instead of resurrecting them. The
+        # old key is not stored again.
+        "show_lines": bool(data.get("show_lines", True)) and not bool(
+            data.get("dimension_text_only", False)),
         "text_justification": _justification_value(
             data.get("text_justification", "middle_left")),
         "color_mode": str(data.get("color_mode", "custom")),
@@ -4334,7 +4360,6 @@ def _rebuild_generated_group(scene, group, viewport, data=None):
     options.update({
         "offset": float(
             data.get("offset", float(data["height"]) * 1.5)),
-        "show_lines": bool(data.get("show_lines", True)),
         "unit_display": str(data.get("unit_display", "system")),
         "decimals": int(data.get("decimals", 2)),
         "arrow_style": str(data.get("arrow_style", "closed")),
@@ -4636,6 +4661,55 @@ def _dimension_text_anchor(scene, group, data):
         return None
 
 
+def _dimension_text_axes(scene, group, data, right, up, normal):
+    """Reading axes of a dimension label, or the plane axes.
+
+    Edge and converted-dimension labels run along the measured
+    edge / main segment, not horizontally: the drawing flips
+    the direction to read left to right against the plane
+    right and takes glyph up as normal x reading (see
+    _add_edge_dimension and _build_converted_group). The hit
+    box must use those axes, or clicks near the ends of a
+    vertical or diagonal label miss while clicks beside it
+    hit. The direction comes from the same source the anchor
+    derivation uses, so it is known even when the anchor is
+    stored; when it cannot be derived, the plane axes keep
+    the historical box.
+    """
+    try:
+        if data.get("kind") == "converted_dimension":
+            segments = _stored_segments(data.get("segments"))
+            if not segments:
+                return right, up
+            a, b = max(segments, key=lambda seg: (
+                seg[1] - seg[0]).length())
+        else:
+            refs = data.get("sources") or []
+            if not refs:
+                return right, up
+            live_sources = _LIVE_LINKS.get(group.uid, [])
+            source = _resolve_reference(
+                scene, refs[0],
+                live_sources[0] if live_sources else None)
+            measured = _measure(source, "edge")
+            a, b = measured["a"], measured["b"]
+        direction = b - a
+        # The label is drawn in the annotation plane: project
+        # the measured direction into it, as _add_edge_dimension
+        # projects the edge endpoints.
+        direction = direction - normal * QVector3D.dotProduct(
+            direction, normal)
+        if direction.length() <= 1e-8:
+            return right, up
+        direction = _unit(direction)
+        reading = direction if QVector3D.dotProduct(
+            direction, right) >= 0 else -direction
+        glyph_up = _unit(QVector3D.crossProduct(normal, reading))
+        return reading, glyph_up
+    except Exception:
+        return right, up
+
+
 def _leader_text_hit(scene, viewport, x, y):
     """Nearest generated text whose box contains (x, y).
 
@@ -4644,7 +4718,10 @@ def _leader_text_hit(scene, viewport, x, y):
     dimension labels (edge and converted dimension) from
     their stored dimension_text_anchor, or from the source
     edge for older groups with neither anchor nor offset.
-    The nearest anchor wins when boxes overlap.
+    Leader/callout text is horizontal, so its box follows
+    the plane axes; a dimension label runs along the
+    measured direction, so its box follows the label reading
+    axes. The nearest anchor wins when boxes overlap.
     """
     candidates = []
     for group, _parent, _index, _path in _group_locations(scene):
@@ -4678,16 +4755,23 @@ def _leader_text_hit(scene, viewport, x, y):
             continue
         try:
             height = float(data.get("height", 0.10))
-            right, up, _normal = _view_basis(
+            right, up, normal = _view_basis(
                 _view_for_plane(data.get("plane")), None)
         except Exception:
             continue
+        # Only a dimension label leaves the plane axes: its
+        # box turns with the label. Leader/callout boxes keep
+        # the plane right/up exactly as before.
+        text_right, text_up = right, up
+        if _is_dimension_data(data):
+            text_right, text_up = _dimension_text_axes(
+                scene, group, data, right, up, normal)
         lines = text.split("\n")
         width = max(len(line) for line in lines) * height * 0.62
         width += height * float(data.get("text_margin", 0.60)) * 2.0
         block = len(lines) * height * 1.25
         corners = [
-            anchor + right * sx * width + up * sy * block
+            anchor + text_right * sx * width + text_up * sy * block
             for sx in (-1.0, 1.0) for sy in (-1.0, 1.0)]
         pixels = [_world_to_pixel(viewport, corner)
                   for corner in corners]
@@ -4843,8 +4927,6 @@ def _apply_panel_settings(data, options):
     if not options:
         return data
     for key in _STYLE_PREFERENCE_KEYS:
-        if key == "total":
-            continue
         if key in options:
             data[key] = copy.deepcopy(options[key])
     if "layer" in options:
@@ -5498,14 +5580,13 @@ class Dimensions3DPanel(QWidget):
         self.show_lines = QCheckBox("Show lines", self)
         self.show_lines.setChecked(True)
         self.show_lines.setToolTip(
-            "Show dimension and leader lines.")
-        self.total = QCheckBox("Create total too", self)
-        self.total.setChecked(False)
-        self.total.setToolTip(
-            "Also create a total for the selection.")
-        # Three balanced columns of controls: dimension and
-        # text, offset and frame, then symbol, output and
-        # layer, seven rows each instead of one long form.
+            "Show dimension and leader lines. For a dimension, "
+            "off leaves only the text (and its underline, when "
+            "enabled), with no dimension or extension lines "
+            "and no arrows.")
+        # Three columns of controls: dimension and text,
+        # offset and frame, then symbol, output and layer,
+        # instead of one long form.
         columns = QHBoxLayout()
         left_form = make_form()
         add_row(left_form, "Baseline:", self.baseline)
@@ -5542,7 +5623,6 @@ class Dimensions3DPanel(QWidget):
                 "Custom color:", self.color_button)
         add_row(right_form, "Layer:", self.layer)
         right_form.addRow(self.show_lines)
-        right_form.addRow(self.total)
         columns.addLayout(left_form, 1)
         columns.addLayout(middle_form, 1)
         columns.addLayout(right_form, 1)
@@ -5595,7 +5675,8 @@ class Dimensions3DPanel(QWidget):
             "loads with this file; Export and Import style "
             "carry a style between files as a JSON file. The "
             "Pattern settings belong specifically to the "
-            "leader line; dimension lines keep closed arrows. "
+            "leader line; Show lines off leaves a dimension "
+            "with no lines and no arrows, only its text. "
             "Leader text may have several lines (Enter). To "
             "move a leader, use Drag text in the viewport, or "
             "select it, choose Text only, "
@@ -6030,8 +6111,6 @@ class Dimensions3DPanel(QWidget):
                 pass
         if "show_lines" in prefs:
             self.show_lines.setChecked(bool(prefs["show_lines"]))
-        if "total" in prefs:
-            self.total.setChecked(bool(prefs["total"]))
 
     def apply_style(self, name=None) -> bool:
         """Apply a style saved in the active file only."""
@@ -6370,7 +6449,6 @@ class Dimensions3DPanel(QWidget):
             "color": list(self._color),
             "layer": self.layer.currentData(),
             "show_lines": self.show_lines.isChecked(),
-            "total": self.total.isChecked(),
             "unit_display": self.unit_display.currentData(),
             "decimals": self.decimals.value(),
             "arrow_style": "closed",
